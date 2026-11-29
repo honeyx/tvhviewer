@@ -1737,6 +1737,7 @@ class TVHeadendClient(QMainWindow):
         self.osd_skin = None
         self.osd_overlay = None
         self._osd_ready = False  # stays False briefly at startup so the initial volume sync doesn't pop an OSD
+        self.osd_dialog = None  # the skinned timer dialog while it is open
         self._shortcuts = []
         self._shortcut_cmds = []
         self.osd_screen = None
@@ -2884,11 +2885,15 @@ class TVHeadendClient(QMainWindow):
 
     def apply_osd_input_state(self):
         """While an OSD window is open the remote navigates it: the OSD keys
-        are live and the global ones (channel +/-, digits, ...) are parked."""
-        active = self.osd_screen is not None
+        are live and the global ones (channel +/-, digits, ...) are parked.
+        The timer dialog takes the arrow keys, OK/Back and the digits."""
+        dialog = getattr(self, 'osd_dialog', None) is not None
+        active = self.osd_screen is not None or dialog
         for shortcut, command in self._shortcut_cmds:
             if command in self.OSD_NAV_COMMANDS:
                 shortcut.setEnabled(active)
+            elif dialog:
+                shortcut.setEnabled(command.startswith('Number ') or command in ('Mute', 'Volume Up', 'Volume Down'))
             else:
                 shortcut.setEnabled(not active or command in self.OSD_PASSTHROUGH)
 
@@ -3036,6 +3041,12 @@ class TVHeadendClient(QMainWindow):
         self.apply_osd_input_state()
 
     def osd_action(self, action):
+        if getattr(self, 'osd_dialog', None) is not None:          # the timer dialog has the remote
+            self.osd_dialog.handle(action)
+            self._touch_osd()
+            if self.osd_overlay is not None:
+                self.osd_overlay.update()
+            return
         if self.osd_screen is None:
             return
         screen = self.osd_screen
@@ -3713,6 +3724,8 @@ class TVHeadendClient(QMainWindow):
 
     def osd_color(self, color):
         """A coloured remote key. Blue is always the home menu; the others depend on the open window."""
+        if getattr(self, 'osd_dialog', None) is not None:
+            return
         screen = self.osd_screen
         if screen is None:
             if color == 'blue':
@@ -3871,7 +3884,10 @@ class TVHeadendClient(QMainWindow):
         return None
 
     def open_record_dialog(self, event=None, channel=None):
-        """The new-timer dialog; OK records: a running programme locally, a later one on the server"""
+        """The new-timer dialog; OK records: a running programme locally, a later one on the server.
+        With an OSD skin that has the dialog window it is the skin's; otherwise a plain Qt window."""
+        if getattr(self, 'osd_dialog', None) is not None:
+            return
         if event is None and channel is None:
             event, channel = self._event_to_record()
         if not event or not channel:
@@ -3879,22 +3895,67 @@ class TVHeadendClient(QMainWindow):
             return
         german = QLocale.system().language() == QLocale.German
         title = _epg_text(event.get('title'), 'Recording')
+        if osdskin is not None and self.osd_skin is not None and self._osd_ready \
+                and self.osd_skin.window('timerdialog') is not None and self.channels:
+            self._open_skin_timer(event, channel, title, german)
+            return
         dialog = TimerDialog(channel.get('name', ''), title, event['start'], event['stop'], self, german)
+        dialog.setWindowFlag(Qt.WindowStaysOnTopHint, True)      # in front of the OSD
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
         if dialog.exec_() != QDialog.Accepted:
             return
         start, stop = dialog.times()
+        self._start_timer(channel, event, title, start, stop, 'none')
+
+    def _open_skin_timer(self, event, channel, title, german):
+        index = next((i for i, c in enumerate(self.channels) if c.get('uuid') == channel.get('uuid')), 0)
+        dialog = osdskin.OSDTimerDialog(self.osd_skin, self.channels, index, title, event['start'], event['stop'],
+                                        german, on_done=lambda ok: self._timer_dialog_done(ok, event, title))
+        self.osd_dialog = dialog
+        osdskin.set_language('de' if german else 'en')
+        if self.osd_overlay is None:
+            self.osd_overlay = osdskin.OSDOverlay(self)
+        self.osd_overlay.dialog = dialog
+        area = QRect(self.video_frame.mapToGlobal(QPoint(0, 0)), self.video_frame.size())
+        self.osd_overlay.show_layer(self.osd_skin, 'dialog', self.osd_values(), area, None)
+        self.apply_osd_input_state()
+
+    def _close_skin_timer(self):
+        self.osd_dialog = None
+        if self.osd_overlay is not None:
+            self.osd_overlay.dialog = None
+            self.osd_overlay.hide_layer('dialog')
+        self.apply_osd_input_state()
+
+    def _timer_dialog_done(self, ok, event, title):
+        dialog = self.osd_dialog
+        self._close_skin_timer()
+        if not ok or dialog is None:
+            return
+        start, stop = dialog.times()
+        channel = dialog.channels[dialog.channel_index]
+        if dialog.repeat_days():
+            self._notify(self._t("Wiederholungen werden noch nicht unterstützt - einmalige Aufnahme",
+                                 "Repeating isn't supported yet - recording once"))
+        self._start_timer(channel, None if dialog.channel_changed else event, title, start, stop, dialog.after)
+
+    def _start_timer(self, channel, event, title, start, stop, after):
         if stop <= time.time():
             self._notify(self._t("Die Zeit liegt in der Vergangenheit", "That time is in the past"))
             return
         if start <= time.time():
-            self._record_locally(channel, title, stop)
+            self._record_locally(channel, title, stop, after)
         else:
-            same = (start, stop) == (int(event['start']), int(event['stop']))
+            same = bool(event) and (int(start), int(stop)) == (int(event['start']), int(event['stop']))
             self._record_on_server(channel, event if same else None, title, start, stop)
+            if after != 'none':
+                self._notify(self._t("„Danach“ gilt nur für lokale Aufnahmen", "'After' only applies to local recordings"))
 
     _osd_record_event = open_record_dialog
 
-    def _record_locally(self, channel, title, stop):
+    def _record_locally(self, channel, title, stop, after='none'):
         proc = getattr(self, 'ffmpeg_process', None)
         if proc is not None and proc.poll() is None:
             self._notify(self._t("Es läuft schon eine lokale Aufnahme", "A local recording is already running"))
@@ -3912,11 +3973,39 @@ class TVHeadendClient(QMainWindow):
         ms = max(1000, int((stop - time.time()) * 1000))
         self._auto_stop = QTimer(self)
         self._auto_stop.setSingleShot(True)
-        self._auto_stop.timeout.connect(lambda p=proc: self.stop_local_recording()
-                                        if getattr(self, 'ffmpeg_process', None) is p else None)
+        self._auto_stop.timeout.connect(lambda p=proc, a=after: self._finish_local_recording(p, a))
         self._auto_stop.start(ms)
         self._notify(self._t("Aufnahme läuft bis %s" % datetime.fromtimestamp(stop).strftime('%H:%M'),
                              "Recording until %s" % datetime.fromtimestamp(stop).strftime('%H:%M')))
+
+    def _finish_local_recording(self, proc, after):
+        """End time of a timed local recording: stop it, then do what 'After' asked for"""
+        if getattr(self, 'ffmpeg_process', None) is not proc:
+            return                                    # stopped by hand meanwhile
+        self.stop_local_recording()
+        self.run_after_action(after)
+
+    def run_after_action(self, after):
+        if after in (None, 'none'):
+            return
+        if after == 'stopplay':
+            self.stop_playback()
+        elif after == 'quit':
+            self.close()
+        else:
+            commands = {
+                'win32': {'shutdown': ['shutdown', '/s', '/t', '30'], 'hibernate': ['shutdown', '/h'],
+                          'standby': ['rundll32.exe', 'powrprof.dll,SetSuspendState', '0,1,0']},
+                'linux': {'shutdown': ['systemctl', 'poweroff'], 'hibernate': ['systemctl', 'hibernate'],
+                          'standby': ['systemctl', 'suspend']},
+            }.get('win32' if sys.platform == 'win32' else 'linux', {})
+            command = commands.get(after)
+            if command:
+                self._notify(self._t("Aufnahme beendet - Rechner: ", "Recording finished - computer: ") + after, 6000)
+                try:
+                    subprocess.Popen(command)
+                except Exception as e:
+                    self._notify(f"{command[0]}: {e}")
 
     def _record_on_server(self, channel, event, title, start, stop):
         try:
@@ -3959,7 +4048,12 @@ class TVHeadendClient(QMainWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def osd_digit(self, digit):
-        """Direct channel entry: digits collect for 1.5 s, then tune"""
+        """Direct channel entry: digits collect for 1.5 s, then tune (in the timer dialog: typed into the field)"""
+        if getattr(self, 'osd_dialog', None) is not None:
+            self.osd_dialog.digit(digit)
+            if self.osd_overlay is not None:
+                self.osd_overlay.update()
+            return
         self._digit_buffer = (self._digit_buffer + str(digit))[-4:]
         self.statusbar.showMessage(f"Channel: {self._digit_buffer}_")
         self._digit_timer.start(1500)
