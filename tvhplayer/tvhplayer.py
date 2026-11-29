@@ -20,7 +20,7 @@ from PyQt5.QtWidgets import (
     QListWidget, QDialog, QFormLayout, QLineEdit,
     QDialogButtonBox, QMessageBox, QApplication,
     QPushButton, QLabel, QSlider, QStatusBar, QGridLayout, QMenuBar, QRadioButton, QSpinBox, QGraphicsOpacityEffect, QFileDialog,
-    QMenu, QListWidgetItem, QTableWidget, QTableWidgetItem, QHeaderView, QTabWidget, QTextEdit, QSizePolicy, QToolButton, QShortcut, QCheckBox, QGroupBox,  # Added QGroupBox here
+    QMenu, QDateEdit, QTimeEdit, QListWidgetItem, QTableWidget, QTableWidgetItem, QHeaderView, QTabWidget, QTextEdit, QSizePolicy, QToolButton, QShortcut, QCheckBox, QGroupBox,  # Added QGroupBox here
     QScrollArea, QActionGroup, QAbstractItemView, QStackedWidget, QWidgetAction, QKeySequenceEdit
 )
 from PyQt5.QtCore import Qt, QSize, QTimer, QPropertyAnimation, QEasingCurve, QAbstractAnimation, QRect, QRectF, QCoreApplication, QDateTime, pyqtSignal, QThread, QObject, QPoint, QUrl, QLocale
@@ -1571,6 +1571,95 @@ class KeyMapDialog(QDialog):
         return result
 
 
+def create_server_recording(base, auth, start, stop, channel_uuid, title, description='', event_id=None, log=None):
+    """Schedule a recording on the Tvheadend server. For a programme with an event id the
+    server's own "record this event" call is tried first, otherwise (or if it is refused)
+    a timer with the given times is created. Returns (ok, message)."""
+    def note(text):
+        print("Debug: " + text)
+        if log:
+            log(text)
+    attempts = []
+    if event_id:
+        attempts.append(('create_by_event', {'event_id': event_id, 'config_uuid': ''}))
+    conf = {'enabled': True, 'start': int(start), 'stop': int(stop), 'channel': channel_uuid,
+            'title': {'eng': title or 'Recording'}, 'description': {'eng': description or ''},
+            'comment': 'Scheduled via TVHviewer'}
+    attempts.append(('create', {'conf': json.dumps(conf)}))
+    last = ''
+    for endpoint, data in attempts:
+        try:
+            resp = requests.post(f'{base}/api/dvr/entry/{endpoint}', data=data, auth=auth, timeout=10)
+        except Exception as e:
+            note(f"dvr/entry/{endpoint}: {e}")
+            last = str(e)
+            continue
+        note(f"dvr/entry/{endpoint} -> HTTP {resp.status_code} {resp.text[:300]!r}")
+        if resp.status_code == 200:
+            return True, ''
+        last = f"HTTP {resp.status_code} ({endpoint}) {resp.text.strip()[:60]}"
+    return False, last
+
+
+class TimerDialog(QDialog):
+    """New timer for one programme: channel, date, start, end. OK = record."""
+
+    def __init__(self, channel_name, title, start, stop, parent=None, german=True):
+        super().__init__(parent)
+        t = (lambda de, en: de if german else en)
+        self.setWindowTitle(t("Neuer Timer", "New timer"))
+        self.setModal(True)
+        layout = QVBoxLayout(self)
+        head = QLabel("<b>%s</b>" % (title or ''))
+        head.setWordWrap(True)
+        layout.addWidget(head)
+        form = QFormLayout()
+        form.addRow(t("Sender", "Channel"), QLabel(channel_name))
+        form.addRow(t("Aktion", "Action"), QLabel(t("Aufnahme", "Record")))
+        begin = QDateTime.fromSecsSinceEpoch(int(start))
+        end = QDateTime.fromSecsSinceEpoch(int(stop))
+        self.date = QDateEdit(begin.date())
+        self.date.setDisplayFormat('dd.MM.yyyy')
+        self.date.setCalendarPopup(True)
+        self.start_edit = QTimeEdit(begin.time())
+        self.start_edit.setDisplayFormat('HH:mm')
+        self.end_edit = QTimeEdit(end.time())
+        self.end_edit.setDisplayFormat('HH:mm')
+        form.addRow(t("Datum", "Date"), self.date)
+        form.addRow(t("Start", "Start"), self.start_edit)
+        form.addRow(t("Ende", "End"), self.end_edit)
+        layout.addLayout(form)
+        self.hint = QLabel()
+        layout.addWidget(self.hint)
+        for edit in (self.date, self.start_edit, self.end_edit):
+            (edit.dateChanged if edit is self.date else edit.timeChanged).connect(self._update_hint)
+        self._t = t
+        self._update_hint()
+        box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        box.accepted.connect(self.accept)
+        box.rejected.connect(self.reject)
+        layout.addWidget(box)
+
+    def times(self):
+        """(start, stop) as unix times; an end before the start means the next day"""
+        begin = QDateTime(self.date.date(), self.start_edit.time())
+        end = QDateTime(self.date.date(), self.end_edit.time())
+        if end <= begin:
+            end = end.addDays(1)
+        return begin.toSecsSinceEpoch(), end.toSecsSinceEpoch()
+
+    def _update_hint(self):
+        start, stop = self.times()
+        now = time.time()
+        if stop <= now:
+            text = self._t("Liegt in der Vergangenheit.", "This is in the past.")
+        elif start <= now:
+            text = self._t("Läuft jetzt: wird lokal aufgenommen.", "Running now: recorded locally.")
+        else:
+            text = self._t("Wird auf dem Tvheadend-Server geplant.", "Scheduled on the Tvheadend server.")
+        self.hint.setText(text)
+
+
 class TVHeadendClient(QMainWindow):
     serverListReady = pyqtSignal(str, list, str)     # window key, rows, error text
     osdMessage = pyqtSignal(str)                     # notice for the OSD, from worker threads
@@ -2554,7 +2643,7 @@ class TVHeadendClient(QMainWindow):
        **{f'Favourite {d}': f'Shift+{d}' for d in range(10)})
     # keys that always work in addition to the profile (hardware keys, Esc as "back", Alt+Enter)
     EXTRA_KEYS = {'OSD Back': 'Esc', 'Mute': 'Volume Mute', 'Volume Up': 'Ctrl+Up', 'Volume Down': 'Ctrl+Down',
-                  'Full Screen': 'Alt+Return', 'Pause': 'Ctrl+P'}
+                  'Full Screen': 'Alt+Return', 'Pause': 'Ctrl+P', 'Record': 'Ctrl+R'}
     JUMP_SECONDS = 30
 
     def install_crash_log(self):
@@ -2788,7 +2877,7 @@ class TVHeadendClient(QMainWindow):
     OSD_NAV_COMMANDS = ('OSD Up', 'OSD Down', 'OSD Left', 'OSD Right', 'OSD OK', 'OSD Back',
                         'OSD Red', 'OSD Green', 'OSD Yellow', 'OSD Blue')
     # keys that keep working while an OSD window has the remote
-    OSD_PASSTHROUGH = ('Mute', 'Volume Up', 'Volume Down',
+    OSD_PASSTHROUGH = ('Mute', 'Volume Up', 'Volume Down', 'Record',
                        'Channel Plus', 'Channel Minus', 'Favourite Plus', 'Favourite Minus',
                        'Channel List', 'OSD Channel List', 'OSD Favourites List', 'OSD Menu')   # these toggle/switch the open window
     OSD_IDLE_MS = 40000   # an open OSD window closes itself after this long without input
@@ -3464,7 +3553,7 @@ class TVHeadendClient(QMainWindow):
         self._shortcuts = []
         self._shortcut_cmds = []
         if not getattr(self, '_osd_message_connected', False):
-            self.osdMessage.connect(self._osd_notice)
+            self.osdMessage.connect(self._notify)
             self._osd_message_connected = True
         handlers = self.keymap_handlers()
         used = {}
@@ -3531,11 +3620,13 @@ class TVHeadendClient(QMainWindow):
     # playback keys of the profile
     # ------------------------------------------------------------------
     def record_key(self):
+        """Record: the new-timer dialog for the programme in question; while a local
+        recording runs (and no OSD window is open) it stops that recording instead"""
         proc = getattr(self, 'ffmpeg_process', None)
-        if proc is not None and proc.poll() is None:
+        if proc is not None and proc.poll() is None and self.osd_screen is None:
             self.stop_local_recording()
         else:
-            self.start_local_recording()
+            self.open_record_dialog()
 
     def pause_toggle(self):
         try:
@@ -3735,34 +3826,111 @@ class TVHeadendClient(QMainWindow):
         self._osd_context = menu
         menu.popup(corner)
 
-    def _osd_record_event(self, event, channel):
-        """Schedule a Tvheadend recording of a programme (worker thread, result as OSD notice)"""
-        if not event:
-            self._osd_notice(self._t("Keine Sendung gewählt", "No programme selected"))
+    def _notify(self, text, ms=4000):
+        """Message in the status bar and, when an OSD skin is on, on the video"""
+        self.statusbar.showMessage(text, 8000)
+        self._osd_notice(text, ms)
+
+    def _log(self, text):
+        log = getattr(self, '_crash_log', None)
+        if log:
+            try:
+                log.write(f"\n[{datetime.now():%Y-%m-%d %H:%M:%S}] {text}\n")
+            except Exception:
+                pass
+
+    def _event_to_record(self):
+        """(event, channel) the Record key / red button refers to: the programme chosen in the
+        open OSD window, else the one running now on the channel being watched"""
+        screen = self.osd_screen
+        if screen is not None:
+            key = self._osd_window_key()
+            if key == 'timeline':
+                return screen.event, screen.channel()
+            if key == 'epgchannel':
+                lst = screen.lists[next(iter(screen.lists))] if screen.lists else None
+                item = lst.current if lst is not None else None
+                return (item['data'] if item else None), screen.epg_channel
+            if key == 'channels':
+                channel_item = screen.lists['2'].current if '2' in screen.lists else None
+                channel = channel_item['data'] if channel_item else None
+                events = screen.lists.get('100')
+                if screen.focus == '100' and events is not None and events.current:
+                    return events.current['data'], channel
+                if channel:
+                    return self._running_event(channel), channel
+                return None, None
+        channel = self.current_channel_data
+        return (self._running_event(channel), channel) if channel else (None, None)
+
+    def _running_event(self, channel):
+        now_ts = time.time()
+        for ev in self.epg_cache['events_by_channel'].get((channel or {}).get('uuid'), []):
+            if ev.get('start', 0) <= now_ts < ev.get('stop', 0):
+                return ev
+        return None
+
+    def open_record_dialog(self, event=None, channel=None):
+        """The new-timer dialog; OK records: a running programme locally, a later one on the server"""
+        if event is None and channel is None:
+            event, channel = self._event_to_record()
+        if not event or not channel:
+            self._notify(self._t("Keine Sendung zum Aufnehmen gewählt", "No programme to record"))
             return
+        german = QLocale.system().language() == QLocale.German
+        title = _epg_text(event.get('title'), 'Recording')
+        dialog = TimerDialog(channel.get('name', ''), title, event['start'], event['stop'], self, german)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        start, stop = dialog.times()
+        if stop <= time.time():
+            self._notify(self._t("Die Zeit liegt in der Vergangenheit", "That time is in the past"))
+            return
+        if start <= time.time():
+            self._record_locally(channel, title, stop)
+        else:
+            same = (start, stop) == (int(event['start']), int(event['stop']))
+            self._record_on_server(channel, event if same else None, title, start, stop)
+
+    _osd_record_event = open_record_dialog
+
+    def _record_locally(self, channel, title, stop):
+        proc = getattr(self, 'ffmpeg_process', None)
+        if proc is not None and proc.poll() is None:
+            self._notify(self._t("Es läuft schon eine lokale Aufnahme", "A local recording is already running"))
+            return
+        folder = self.config.get('recordings_path') or self.config.get('recording_path') or str(Path.home())
+        folder = resolve_media_path(folder)
+        if not os.path.isdir(folder):
+            folder = str(Path.home())
+        safe = re.sub(r'[\\/:*?"<>|]+', '_', f"{channel.get('name', '')} - {title}").strip()[:120]
+        path = os.path.join(folder, f"{safe} {datetime.now():%Y-%m-%d %H-%M}.ts")
+        self.start_local_recording(channel.get('name'), file_path=path)
+        proc = getattr(self, 'ffmpeg_process', None)
+        if proc is None:
+            return
+        ms = max(1000, int((stop - time.time()) * 1000))
+        self._auto_stop = QTimer(self)
+        self._auto_stop.setSingleShot(True)
+        self._auto_stop.timeout.connect(lambda p=proc: self.stop_local_recording()
+                                        if getattr(self, 'ffmpeg_process', None) is p else None)
+        self._auto_stop.start(ms)
+        self._notify(self._t("Aufnahme läuft bis %s" % datetime.fromtimestamp(stop).strftime('%H:%M'),
+                             "Recording until %s" % datetime.fromtimestamp(stop).strftime('%H:%M')))
+
+    def _record_on_server(self, channel, event, title, start, stop):
         try:
             base, auth = self._server_base()
         except Exception:
-            self._osd_notice("Tvheadend: no server")
+            self._notify("Tvheadend: no server")
             return
-        title = _epg_text(event.get('title'), 'Recording')
+        desc = _epg_text((event or {}).get('description'), _epg_text((event or {}).get('summary')))
         ok_text = self._t("Aufnahme geplant: ", "Recording scheduled: ") + title
 
         def work():
-            try:
-                if event.get('eventId'):
-                    resp = requests.post(f'{base}/api/dvr/entry/create_by_event',
-                                         data={'event_id': event['eventId']}, auth=auth, timeout=8)
-                else:
-                    conf = {'start': event['start'], 'stop': event['stop'],
-                            'channel': event.get('channelUuid') or channel.get('uuid'),
-                            'title': {'eng': title}, 'description': {'eng': _epg_text(event.get('description'))}}
-                    resp = requests.post(f'{base}/api/dvr/entry/create', data={'conf': json.dumps(conf)},
-                                         auth=auth, timeout=8)
-                resp.raise_for_status()
-                self.osdMessage.emit(ok_text)
-            except Exception as e:
-                self.osdMessage.emit("Tvheadend: " + str(e)[:80])
+            ok, error = create_server_recording(base, auth, start, stop, channel.get('uuid'), title, desc,
+                                                (event or {}).get('eventId'), log=self._log)
+            self.osdMessage.emit(ok_text if ok else "Tvheadend: " + error)
         threading.Thread(target=work, daemon=True).start()
 
     def _osd_delete_entry(self, data, key):
@@ -4584,7 +4752,7 @@ class TVHeadendClient(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to play media: {str(e)}")
 
-    def start_local_recording(self, channel_name=None):
+    def start_local_recording(self, channel_name=None, file_path=None):
         """Record channel stream to local disk using ffmpeg"""
         try:
             if not channel_name:
@@ -4596,26 +4764,27 @@ class TVHeadendClient(QMainWindow):
 
             print(f"Debug: Starting local recording for channel: {channel_name}")
             
-            # Show file save dialog, defaulting to wherever the last
-            # recording was saved (falls back to the home directory)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            default_filename = f"recording_{channel_name}_{timestamp}.ts"  # Using .ts format initially
-            default_dir = self.config.get('recordings_path') or self.config.get('recording_path', str(Path.home()))
-            if not default_dir or not os.path.isdir(default_dir):
-                default_dir = str(Path.home())
-            default_path = os.path.join(default_dir, default_filename)
+            if not file_path:
+                # Show file save dialog, defaulting to wherever the last
+                # recording was saved (falls back to the home directory)
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                default_filename = f"recording_{channel_name}_{timestamp}.ts"  # Using .ts format initially
+                default_dir = self.config.get('recordings_path') or self.config.get('recording_path', str(Path.home()))
+                if not default_dir or not os.path.isdir(default_dir):
+                    default_dir = str(Path.home())
+                default_path = os.path.join(default_dir, default_filename)
 
-            file_path, _ = QFileDialog.getSaveFileName(
-                self,
-                "Save Recording As",
-                default_path,
-                "TS Files (*.ts);;MP4 Files (*.mp4);;All Files (*.*)",
-                options=QFileDialog.DontUseNativeDialog
-            )
+                file_path, _ = QFileDialog.getSaveFileName(
+                    self,
+                    "Save Recording As",
+                    default_path,
+                    "TS Files (*.ts);;MP4 Files (*.mp4);;All Files (*.*)",
+                    options=QFileDialog.DontUseNativeDialog
+                )
             
-            if not file_path:  # User cancelled
-                print("Debug: Recording cancelled - no file selected")
-                return
+                if not file_path:  # User cancelled
+                    print("Debug: Recording cancelled - no file selected")
+                    return
 
             # Remember this location for next time
             self.config['recording_path'] = os.path.dirname(file_path)
