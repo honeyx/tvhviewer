@@ -110,11 +110,16 @@ channel entry, `Space` pause, `X` stop, `R` or `Ctrl+R` record, `Shift+Left`/`Sh
 
 Recording: the red *Record* button (timeline with a programme selected, channel EPG) and the
 `Record` key (`R` / `Ctrl+R`, also in the channel list - with `Right` you can pick a programme in
-the list first - and while watching) open a *New timer* window for the programme: channel, date, start and end
-can be changed, `OK` starts the recording. A programme that is running now is recorded locally with
-ffmpeg into the recordings folder (and stops at the end time); a programme in the future is
-scheduled on the Tvheadend server. Pressing the key again during a local recording stops it.
-If the server refuses a timer, the reason is shown and written to `tvhviewer.log`.
+the list first - and while watching) open the *New timer* window for the programme, drawn by the
+skin (its `DialogDateTime.xml`; without one a plain window that stays in front of the OSD is used).
+Move with the arrow keys (the skin's own navigation), `Left`/`Right` change the channel and the
+*After* entry, the digit keys type date and times, `Enter` on a day toggles it and on *OK* starts
+the recording, `Backspace` cancels. A programme that is running now is recorded locally with ffmpeg
+into the recordings folder and stops at the end time; then *After* is carried out (none, playback off,
+quit the viewer, standby, hibernate, shut down). A programme in the future is scheduled on the
+Tvheadend server (*After* and repeating weekdays are not supported there yet). Pressing the key
+again during a local recording stops it. If the server refuses a timer, the reason is shown and
+written to `tvhviewer.log`.
 
 Coloured buttons: the captions come from the skin, the function depends on the window.
 Blue opens the OSD menu (in the channel list and the file windows it is *Kontext*, a small
