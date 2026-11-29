@@ -307,13 +307,13 @@ UI_STRINGS = {
     'de': {'901': 'TV / Radio / Fav', '902': 'EPG anzeigen', '903': 'Favoriten-Editor', '904': 'Kontext', '3': 'Videos',
            '136': 'Wiedergabeliste', '341': 'DVD', '654': 'Auswerfen',
            '906': 'Hinzufügen', '905': 'Ebene höher', '103': 'Sortieren', '100': 'Ansicht',
-           '602': 'Sender', '112': 'Aktion', '636': 'Datum', '633': 'Start', '634': 'Ende', '111': 'Danach', '186': 'OK',
+           '637': 'Vorlauf', '638': 'Nachlauf', '602': 'Sender', '112': 'Aktion', '636': 'Datum', '633': 'Start', '634': 'Ende', '111': 'Danach', '186': 'OK', '187': 'Abbrechen',
            '20': 'Mo', '21': 'Di', '22': 'Mi', '23': 'Do', '24': 'Fr', '25': 'Sa', '26': 'So',
            },
     'en': {'901': 'TV / Radio / Fav', '902': 'Show EPG', '903': 'Favourites editor', '904': 'Context', '3': 'Videos',
            '136': 'Playlist', '341': 'DVD', '654': 'Eject',
            '906': 'Add', '905': 'Level up', '103': 'Sort', '100': 'View as',
-           '602': 'Channel', '112': 'Action', '636': 'Date', '633': 'Start', '634': 'End', '111': 'After', '186': 'OK',
+           '637': 'Lead-in', '638': 'Run-on', '602': 'Channel', '112': 'Action', '636': 'Date', '633': 'Start', '634': 'End', '111': 'After', '186': 'OK', '187': 'Cancel',
            '20': 'Mon', '21': 'Tue', '22': 'Wed', '23': 'Thu', '24': 'Fri', '25': 'Sat', '26': 'Sun',
            },
 }
@@ -366,17 +366,26 @@ def _draw_image(painter, skin, ctl, values, rect):
         if target.width() <= 0 or target.height() <= 0:
             target = QRectF(rect.x(), rect.y(), pix.width(), pix.height())
         painter.drawPixmap(target, pix, QRectF(pix.rect()))
-    elif ctl.get('graphicstyp', '').lower() in ('rectangle', 'gradient_rectangle') and ctl.get('color'):
+    elif ctl.get('graphicstyp', '').lower() in ('rectangle', 'gradient_rectangle', 'roundrect', 'gradient_roundrect') \
+            and ctl.get('color'):
         color = parse_color(ctl['color'])
         if color.alpha() and rect.width() > 0 and rect.height() > 0:
-            if ctl.get('color2') and 'gradient' in ctl.get('graphicstyp', '').lower():
+            style = ctl.get('graphicstyp', '').lower()
+            brush = color
+            if ctl.get('color2') and 'gradient' in style:
                 from PyQt5.QtGui import QLinearGradient
-                grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-                grad.setColorAt(0, color)
-                grad.setColorAt(1, parse_color(ctl['color2']))
-                painter.fillRect(rect, grad)
+                brush = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+                brush.setColorAt(0, color)
+                brush.setColorAt(1, parse_color(ctl['color2']))
+            corner = _num(ctl, 'corner', 0) if 'round' in style else 0
+            if corner > 0:
+                painter.save()
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(brush)
+                painter.drawRoundedRect(QRectF(rect), corner, corner)
+                painter.restore()
             else:
-                painter.fillRect(rect, color)
+                painter.fillRect(rect, brush)
 
 
 def _draw_label(painter, skin, ctl, values, rect):
@@ -659,7 +668,12 @@ def render(painter, skin, key, values, width, height, screen=None, thumb=None):
             if ctype == 'image' and ctl.get('id') in ('4', '7', '25'):   # templates the grid code uses
                 continue
         if screen is not None and getattr(screen, 'key', '') == 'timerdialog':
-            if _draw_dialog_control(painter, skin, ctl, ctype, rect, values, screen):
+            if not all(abs(v) < 20000 for v in (rect.x(), rect.y(), rect.width(), rect.height())):
+                continue                                    # broken geometry would crash Qt's rasteriser
+            try:
+                if _draw_dialog_control(painter, skin, ctl, ctype, rect, values, screen):
+                    continue
+            except Exception:
                 continue
         if ctype == 'textbox':
             _draw_textbox(painter, skin, ctl, values, rect)
@@ -1038,51 +1052,106 @@ def _dialog_font_color(ctl, focused, default='FFFFFFFF'):
     return parse_color(sel if focused else (ctl.get('textcolor') or default), default)
 
 
+def _spin_font(skin, ctl, window):
+    """Font of a host-drawn spin value: its own, else a mid-size one of the skin (the skin default is often huge)"""
+    name = ctl.get('font')
+    if not name or name.lower() not in skin.fonts:
+        for candidate in ('font16', 'font14', 'font18', 'font12'):
+            if candidate in skin.fonts:
+                return skin.qfont(candidate)
+    return skin.qfont(name)
+
+
+def _draw_arrow(painter, skin, names, target):
+    for name in names:
+        pix = skin.pixmap(name)
+        if pix is not None:
+            painter.drawPixmap(target, pix, QRectF(pix.rect()))
+            return
+
+
+def _draw_dialog_spin(painter, skin, ctl, rect, dlg, focused):
+    """A host-drawn Spincontrol. Numbers (orientation vertical): value, then up/down arrows stacked.
+    Texts (channel, action, after): left/right arrows, then the value."""
+    ident = ctl.get('id')
+    painter.setFont(_spin_font(skin, ctl, dlg.window))
+    color = parse_color(ctl.get('textselectedcolor') or 'FF45BDFC', 'FF45BDFC') if focused else \
+        parse_color(ctl.get('textcolor') or 'FFFFFFFF', 'FFFFFFFF')
+    painter.setPen(color)
+    fm = painter.fontMetrics()
+    suffix = 'focus' if focused else 'nofocus'
+    if ident in dlg.NUM_FIELDS:
+        text = dlg.num_text(ident)
+        width = fm.horizontalAdvance(text)
+        painter.drawText(QRectF(rect.x(), rect.y() - 6, width + 4, rect.height() + 12),
+                         int(Qt.AlignLeft | Qt.AlignVCenter), text)
+        ax, size = rect.x() + width + 10, 14.0
+        cy = rect.y() + rect.height() / 2
+        _draw_arrow(painter, skin, ['arrow_up_%s.png' % suffix, 'arrow_up_nofocus.png'], QRectF(ax, cy - size - 1, size, size))
+        _draw_arrow(painter, skin, ['arrow_down_%s.png' % suffix, 'arrow_down_nofocus.png'], QRectF(ax, cy + 1, size, size))
+        return
+    size = 16.0
+    cy = rect.y() + rect.height() / 2
+    _draw_arrow(painter, skin, ['arrow_left_%s_button.png' % suffix, 'arrow_left_%s.png' % suffix, 'arrow_left_nofocus.png'],
+                QRectF(rect.x(), cy - size / 2, size, size))
+    _draw_arrow(painter, skin, ['arrow_right_%s_button.png' % suffix, 'arrow_right_%s.png' % suffix, 'arrow_right_nofocus.png'],
+                QRectF(rect.x() + size + 2, cy - size / 2, size, size))
+    painter.drawText(QRectF(rect.x() + 2 * size + 12, rect.y() - 6, 500, rect.height() + 12),
+                     int(Qt.AlignLeft | Qt.AlignVCenter), dlg.spin_text(ident))
+
+
 def _draw_dialog_control(painter, skin, ctl, ctype, rect, values, dlg):
     """Controls of the timer dialog that carry live data. True when drawn here."""
     ident = ctl.get('id')
     focused = dlg.focus == ident and ident is not None
     if ctype == 'label':
         label = (ctl.get('label') or '').strip()
-        if ident == '14' and label == '-':                       # heading: the programme
-            font = skin.qfont(ctl.get('font'))
-            painter.setFont(font)
-            painter.setPen(parse_color(ctl.get('textcolor'), 'FF000000'))
-            painter.drawText(rect, int(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap), dlg.title)
+        if (label in ('', '-') and ident in ('14', None)) or (label == '-' and ident is None):   # heading: the programme
+            painter.setFont(skin.qfont(ctl.get('font')))
+            painter.setPen(parse_color(ctl.get('textcolor'), 'FFFFFFFF'))
+            align = Qt.AlignHCenter if (ctl.get('align') or '').lower() == 'center' else \
+                (Qt.AlignRight if (ctl.get('align') or '').lower() == 'right' else Qt.AlignLeft)
+            painter.drawText(rect, int(align | Qt.AlignVCenter), dlg.title)
             return True
-        return label in (':', '.')                              # separators are not drawn
+        # narrow separators (':' / '.') sit under the input fields in some skins and are not shown
+        return label in (':', '.') and rect.width() <= 20
     if ctype == 'button':
-        if ident == '12':
+        if ident in ('12', '9'):                          # OK / Cancel
             _draw_button(painter, skin, ctl, values, rect, focused=focused)
             return True
         return False
-    if ctype == 'selectbutton':                                  # value in a wide button (other skins)
+    if ctype == 'selectbutton':                                  # value between two arrows (other skins)
         focus_img, nofocus_img = default_pills(skin, ctl)
+        arrow_w = _num(_sub(ctl, 'imgleftfocus') or {}, 'width', 0) or 0
         image = focus_img if focused else nofocus_img
+        pill = QRectF(rect.x() + arrow_w, rect.y(), rect.width() - 2 * arrow_w, rect.height()) if arrow_w else QRectF(rect)
         if image:
-            _draw_image(painter, skin, dict(image), values, QRectF(rect))
+            _draw_image(painter, skin, dict(image), values, pill)
+        for side in ('left', 'right'):
+            arrow = _sub(ctl, 'img%s' % side) or {}
+            pix = skin.pixmap(arrow.get('texture') or 'arrow_%s_nofocus.png' % side)   # no texture = the host's arrow
+            if pix is not None:
+                x = rect.x() if side == 'left' else rect.right() - arrow_w
+                h = _num(arrow, 'height', pix.height()) or pix.height()
+                painter.drawPixmap(QRectF(x, rect.y() + (rect.height() - h) / 2, arrow_w, h), pix, QRectF(pix.rect()))
         label = _sub(ctl, 'buttonlabel') or {}
         painter.setFont(skin.qfont(label.get('font') or ctl.get('font')))
-        painter.setPen(_dialog_font_color(label or ctl, focused))
-        painter.drawText(rect, int(Qt.AlignCenter), dlg.spin_text(ident))
+        base = label.get('textcolor') or label.get('disabledcolor') or 'FFFFFFFF'
+        painter.setPen(parse_color((label.get('textselectedcolor') or base) if focused else base, 'FFFFFFFF'))
+        painter.drawText(pill, int(Qt.AlignCenter), dlg.spin_text(ident))
         return True
     if ctype == 'spincontrol':
-        text = dlg.spin_text(ident)
-        painter.setFont(skin.qfont(ctl.get('font')))
-        painter.setPen(_dialog_font_color(ctl, focused, 'FFDDDDDD'))
-        painter.drawText(QRectF(rect.right(), rect.y(), 700, rect.height()),
-                         int(Qt.AlignLeft | Qt.AlignVCenter), text)
+        _draw_dialog_spin(painter, skin, ctl, rect, dlg, focused)
         return True
     if ctype == 'numinput':
         if ident not in dlg.NUM_FIELDS:
             return True
-        if focused:
-            image = _sub(ctl, 'imgfocus')
-            if image:
-                _draw_image(painter, skin, dict(image), values, QRectF(rect))
+        image = _sub(ctl, 'imgfocus') if focused else _sub(ctl, 'imgnofocus')
+        if image:
+            _draw_image(painter, skin, dict(image), values, QRectF(rect))
         label = _sub(ctl, 'buttonlabel') or {}
         painter.setFont(skin.qfont(label.get('font') or ctl.get('font')))
-        painter.setPen(_dialog_font_color(label, focused))
+        painter.setPen(_dialog_font_color(label, focused, label.get('disabledcolor') or 'FFFFFFFF'))
         painter.drawText(rect, int(Qt.AlignCenter), dlg.num_text(ident))
         return True
     if ctype == 'checkmark':
@@ -1094,8 +1163,16 @@ def _draw_dialog_control(painter, skin, ctl, ctype, rect, values, dlg):
         painter.setFont(font)
         painter.setPen(parse_color(label.get('textselectedcolor') or 'FF45BDFC', 'FF45BDFC') if focused
                        else parse_color(label.get('disabledcolor') or 'FFDDDDDD', 'FFDDDDDD'))
-        painter.drawText(rect, int(Qt.AlignLeft | Qt.AlignVCenter), text)
         pix = skin.pixmap(image.get('texture', '')) if image else None
+        if (label.get('align') or '').lower() == 'right':     # the mark comes first, the name after it
+            x = rect.x()
+            if pix is not None:
+                painter.drawPixmap(QRectF(x, rect.y() + (rect.height() - pix.height()) / 2, pix.width(), pix.height()),
+                                   pix, QRectF(pix.rect()))
+                x += pix.width() + 8
+            painter.drawText(QRectF(x, rect.y(), 400, rect.height()), int(Qt.AlignLeft | Qt.AlignVCenter), text)
+            return True
+        painter.drawText(rect, int(Qt.AlignLeft | Qt.AlignVCenter), text)
         if pix is not None:                      # the mark follows the day's name
             x = rect.x() + painter.fontMetrics().horizontalAdvance(text) + 14
             painter.drawPixmap(QRectF(x, rect.y() + (rect.height() - pix.height()) / 2, pix.width(), pix.height()),
@@ -1109,9 +1186,9 @@ class OSDTimerDialog:
     Navigation follows the up/down/left/right links of the skin's controls."""
     key = 'timerdialog'
     NUM_FIELDS = {'4': ('day', 2), '5': ('month', 2), '6': ('year', 4), '2': ('sh', 2), '3': ('sm', 2),
-                  '7': ('eh', 2), '8': ('em', 2)}
+                  '7': ('eh', 2), '8': ('em', 2), '15': ('pre', 2), '16': ('post', 2)}
 
-    def __init__(self, skin, channels, channel_index, title, start, stop, german=True, on_done=None):
+    def __init__(self, skin, channels, channel_index, title, start, stop, german=True, on_done=None, pre=0, post=0):
         self.skin, self.window = skin, skin.window('timerdialog')
         self.channels, self.channel_index = channels, channel_index
         self.title, self.german, self.on_done = title, german, on_done
@@ -1121,7 +1198,7 @@ class OSDTimerDialog:
         self.checks = {str(20 + i): False for i in range(7)}
         t0, t1 = time.localtime(start), time.localtime(stop)
         self.n = {'day': t0.tm_mday, 'month': t0.tm_mon, 'year': t0.tm_year, 'sh': t0.tm_hour, 'sm': t0.tm_min,
-                  'eh': t1.tm_hour, 'em': t1.tm_min}
+                  'eh': t1.tm_hour, 'em': t1.tm_min, 'pre': pre, 'post': post}
         self.buffer = ''
         self.ctls = {c.get('id'): c for c in (self.window.controls if self.window else []) if c.get('id') and c['id'] != '1'}
         default = self.window.default_focus if self.window else ''
@@ -1176,13 +1253,16 @@ class OSDTimerDialog:
                 self.checks[self.focus] = not self.checks[self.focus]
             elif self.focus == '12':
                 self._done(True)
+            elif self.focus == '9':
+                self._done(False)
             else:
                 self._goto(ctl.get('down'))
             return True
         if action in ('pageup', 'pagedown'):
             return True
         target = ctl.get(action, '')
-        if kind in ('spincontrol', 'selectbutton') and action in ('left', 'right') and (target == self.focus or kind == 'selectbutton'):
+        text_spin = kind == 'spincontrol' and self.focus not in self.NUM_FIELDS
+        if kind in ('spincontrol', 'selectbutton') and action in ('left', 'right') and (target == self.focus or kind == 'selectbutton' or text_spin):
             self._spin(1 if action == 'right' else -1)
         elif target in self.ctls:
             self._goto(target)
