@@ -109,6 +109,8 @@ class OSDSkin:
         self.size_x, self.size_y = 1280.0, 720.0
         self.author = ''
         self.fonts = {}
+        self.custom_families = set()     # families of the skin's own font files
+        self.safe_fonts = False          # True while a dialog is drawn: system fonts instead of the skin's own
         self.label_defaults = {}
         self.list_defaults = {}
         self._windows = {}
@@ -145,7 +147,9 @@ class OSDSkin:
             for dirpath, _dirs, files in os.walk(base):
                 for f in files:
                     if f.lower().endswith(('.ttf', '.otf')):
-                        QFontDatabase.addApplicationFont(os.path.join(dirpath, f))
+                        font_id = QFontDatabase.addApplicationFont(os.path.join(dirpath, f))
+                        if font_id >= 0:
+                            self.custom_families.update(n.lower() for n in QFontDatabase.applicationFontFamilies(font_id))
 
     def _load_fonts(self):
         self._register_font_files()
@@ -258,6 +262,8 @@ class OSDSkin:
     def qfont(self, name):
         family, height, style = self.fonts.get((name or 'defaultfont').lower(),
                                                self.fonts.get('defaultfont', ('', 24, 0)))
+        if self.safe_fonts and family and any(c in family.lower() or family.lower() in c for c in self.custom_families):
+            family = ''          # some skin font files crash Qt's text engine on certain machines
         font = QFont(family) if family else QFont()
         font.setPixelSize(max(1, height))
         font.setBold(bool(style & 1))
@@ -629,6 +635,15 @@ def screen_info(skin, key):
 
 
 def render(painter, skin, key, values, width, height, screen=None, thumb=None):
+    """Paint OSD window `key`; dialogs use system fonts (skin font files can crash Qt's text engine)"""
+    skin.safe_fonts = getattr(screen, 'key', '') == 'timerdialog'
+    try:
+        _render(painter, skin, key, values, width, height, screen, thumb)
+    finally:
+        skin.safe_fonts = False
+
+
+def _render(painter, skin, key, values, width, height, screen=None, thumb=None):
     """Paint OSD window `key` (volume/clock/miniepg) into a width x height area"""
     window = skin.window(key)
     if window is None:
