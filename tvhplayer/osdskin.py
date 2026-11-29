@@ -32,6 +32,7 @@ WINDOW_FILES = {   # every entry: candidate file names, first existing one wins 
     'music': ('mymusicfiles.xml',),
     'epgchannel': ('myepgchannel.xml',),
     'timeline': ('mytvguide.xml',), 'timer': ('myTimer.xml',),
+    'timerdialog': ('DialogDateTime.xml',),
 }
 
 _TOKEN = re.compile(r'#[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_:]+)*(?:[+-]\d)?')
@@ -306,10 +307,14 @@ UI_STRINGS = {
     'de': {'901': 'TV / Radio / Fav', '902': 'EPG anzeigen', '903': 'Favoriten-Editor', '904': 'Kontext', '3': 'Videos',
            '136': 'Wiedergabeliste', '341': 'DVD', '654': 'Auswerfen',
            '906': 'Hinzufügen', '905': 'Ebene höher', '103': 'Sortieren', '100': 'Ansicht',
+           '602': 'Sender', '112': 'Aktion', '636': 'Datum', '633': 'Start', '634': 'Ende', '111': 'Danach', '186': 'OK',
+           '20': 'Mo', '21': 'Di', '22': 'Mi', '23': 'Do', '24': 'Fr', '25': 'Sa', '26': 'So',
            },
     'en': {'901': 'TV / Radio / Fav', '902': 'Show EPG', '903': 'Favourites editor', '904': 'Context', '3': 'Videos',
            '136': 'Playlist', '341': 'DVD', '654': 'Eject',
            '906': 'Add', '905': 'Level up', '103': 'Sort', '100': 'View as',
+           '602': 'Channel', '112': 'Action', '636': 'Date', '633': 'Start', '634': 'End', '111': 'After', '186': 'OK',
+           '20': 'Mon', '21': 'Tue', '22': 'Wed', '23': 'Thu', '24': 'Fri', '25': 'Sat', '26': 'Sun',
            },
 }
 # host-supplied captions of file-window buttons (#Lang.xxx placeholders and the view/sort buttons)
@@ -403,9 +408,9 @@ def _draw_label(painter, skin, ctl, values, rect):
         painter.drawText(rect, flags, text)
 
 
-def _draw_button(painter, skin, ctl, values, rect):
-    """A skin Button in its unfocused look: its image, plus its label"""
-    image = _sub(ctl, 'imgnofocus')
+def _draw_button(painter, skin, ctl, values, rect, focused=False):
+    """A skin Button in its unfocused look (focused=True: the focus image): its image, plus its label"""
+    image = (_sub(ctl, 'imgfocus') if focused else None) or _sub(ctl, 'imgnofocus')
     host_pill = False
     pill = 'lstbtn_nofocus_sm.png' if skin.pixmap('lstbtn_nofocus_sm.png') else 'lstbtn_nofocus.png'
     if image is None and _sub(ctl, 'imgfocus') is None and ctl.get('visible', 'true').lower() != 'false' \
@@ -652,6 +657,9 @@ def render(painter, skin, key, values, width, height, screen=None, thumb=None):
                 _draw_timeline_grid(painter, skin, screen, rect)
                 continue
             if ctype == 'image' and ctl.get('id') in ('4', '7', '25'):   # templates the grid code uses
+                continue
+        if screen is not None and getattr(screen, 'key', '') == 'timerdialog':
+            if _draw_dialog_control(painter, skin, ctl, ctype, rect, values, screen):
                 continue
         if ctype == 'textbox':
             _draw_textbox(painter, skin, ctl, values, rect)
@@ -1017,6 +1025,197 @@ def genre_text(event):
     return genre if isinstance(genre, str) else ''
 
 
+# -- the "new timer" dialog (DialogDateTime.xml) ---------------------------------------
+AFTER_ACTIONS = {   # what to do when a local recording ends: key -> (German, English)
+    'none': ('Keine', 'None'), 'stopplay': ('Wiedergabe aus', 'Playback off'),
+    'quit': ('Viewer beenden', 'Quit viewer'), 'standby': ('Energie sparen', 'Standby'),
+    'hibernate': ('Ruhezustand', 'Hibernate'), 'shutdown': ('Rechner herunterfahren', 'Shut down'),
+}
+
+
+def _dialog_font_color(ctl, focused, default='FFFFFFFF'):
+    sel = ctl.get('textselectedcolor') or 'FF45BDFC'
+    return parse_color(sel if focused else (ctl.get('textcolor') or default), default)
+
+
+def _draw_dialog_control(painter, skin, ctl, ctype, rect, values, dlg):
+    """Controls of the timer dialog that carry live data. True when drawn here."""
+    ident = ctl.get('id')
+    focused = dlg.focus == ident and ident is not None
+    if ctype == 'label':
+        label = (ctl.get('label') or '').strip()
+        if ident == '14' and label == '-':                       # heading: the programme
+            font = skin.qfont(ctl.get('font'))
+            painter.setFont(font)
+            painter.setPen(parse_color(ctl.get('textcolor'), 'FF000000'))
+            painter.drawText(rect, int(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap), dlg.title)
+            return True
+        return label in (':', '.')                              # separators are not drawn
+    if ctype == 'button':
+        if ident == '12':
+            _draw_button(painter, skin, ctl, values, rect, focused=focused)
+            return True
+        return False
+    if ctype == 'selectbutton':                                  # value in a wide button (other skins)
+        focus_img, nofocus_img = default_pills(skin, ctl)
+        image = focus_img if focused else nofocus_img
+        if image:
+            _draw_image(painter, skin, dict(image), values, QRectF(rect))
+        label = _sub(ctl, 'buttonlabel') or {}
+        painter.setFont(skin.qfont(label.get('font') or ctl.get('font')))
+        painter.setPen(_dialog_font_color(label or ctl, focused))
+        painter.drawText(rect, int(Qt.AlignCenter), dlg.spin_text(ident))
+        return True
+    if ctype == 'spincontrol':
+        text = dlg.spin_text(ident)
+        painter.setFont(skin.qfont(ctl.get('font')))
+        painter.setPen(_dialog_font_color(ctl, focused, 'FFDDDDDD'))
+        painter.drawText(QRectF(rect.right(), rect.y(), 700, rect.height()),
+                         int(Qt.AlignLeft | Qt.AlignVCenter), text)
+        return True
+    if ctype == 'numinput':
+        if ident not in dlg.NUM_FIELDS:
+            return True
+        if focused:
+            image = _sub(ctl, 'imgfocus')
+            if image:
+                _draw_image(painter, skin, dict(image), values, QRectF(rect))
+        label = _sub(ctl, 'buttonlabel') or {}
+        painter.setFont(skin.qfont(label.get('font') or ctl.get('font')))
+        painter.setPen(_dialog_font_color(label, focused))
+        painter.drawText(rect, int(Qt.AlignCenter), dlg.num_text(ident))
+        return True
+    if ctype == 'checkmark':
+        on = dlg.checks.get(ident, False)
+        image = _sub(ctl, 'imgcheckmark') if on else _sub(ctl, 'imgcheckmarknofocus')
+        label = _sub(ctl, 'label') or {}
+        text = ui_string(label.get('label', ''))
+        font = skin.qfont(label.get('font') or ctl.get('font'))
+        painter.setFont(font)
+        painter.setPen(parse_color(label.get('textselectedcolor') or 'FF45BDFC', 'FF45BDFC') if focused
+                       else parse_color(label.get('disabledcolor') or 'FFDDDDDD', 'FFDDDDDD'))
+        painter.drawText(rect, int(Qt.AlignLeft | Qt.AlignVCenter), text)
+        pix = skin.pixmap(image.get('texture', '')) if image else None
+        if pix is not None:                      # the mark follows the day's name
+            x = rect.x() + painter.fontMetrics().horizontalAdvance(text) + 14
+            painter.drawPixmap(QRectF(x, rect.y() + (rect.height() - pix.height()) / 2, pix.width(), pix.height()),
+                               pix, QRectF(pix.rect()))
+        return True
+    return False
+
+
+class OSDTimerDialog:
+    """The skin's timer dialog: channel, action, date, start, end, what to do afterwards, weekdays, OK.
+    Navigation follows the up/down/left/right links of the skin's controls."""
+    key = 'timerdialog'
+    NUM_FIELDS = {'4': ('day', 2), '5': ('month', 2), '6': ('year', 4), '2': ('sh', 2), '3': ('sm', 2),
+                  '7': ('eh', 2), '8': ('em', 2)}
+
+    def __init__(self, skin, channels, channel_index, title, start, stop, german=True, on_done=None):
+        self.skin, self.window = skin, skin.window('timerdialog')
+        self.channels, self.channel_index = channels, channel_index
+        self.title, self.german, self.on_done = title, german, on_done
+        self.after_keys = list(AFTER_ACTIONS)
+        self.after_index = 0
+        self.values = {}
+        self.checks = {str(20 + i): False for i in range(7)}
+        t0, t1 = time.localtime(start), time.localtime(stop)
+        self.n = {'day': t0.tm_mday, 'month': t0.tm_mon, 'year': t0.tm_year, 'sh': t0.tm_hour, 'sm': t0.tm_min,
+                  'eh': t1.tm_hour, 'em': t1.tm_min}
+        self.buffer = ''
+        self.ctls = {c.get('id'): c for c in (self.window.controls if self.window else []) if c.get('id') and c['id'] != '1'}
+        default = self.window.default_focus if self.window else ''
+        self.focus = default if default in self.ctls else '12'
+        self.channel_changed = False
+
+    # -- texts ----------------------------------------------------------------
+    def spin_text(self, ident):
+        if ident == '13':
+            return self.channels[self.channel_index].get('name', '') if self.channels else ''
+        if ident == '11':
+            return 'Aufnahme' if self.german else 'Record'
+        if ident == '10':
+            de, en = AFTER_ACTIONS[self.after_keys[self.after_index]]
+            return de if self.german else en
+        return ''
+
+    def num_text(self, ident):
+        name, digits = self.NUM_FIELDS.get(ident, ('', 2))
+        return str(self.n.get(name, 0)).zfill(digits)
+
+    @property
+    def after(self):
+        return self.after_keys[self.after_index]
+
+    def repeat_days(self):
+        return [int(i) - 20 for i, on in self.checks.items() if on]
+
+    def times(self):
+        """(start, stop) unix times; an end before the start means the next day. Values are clamped."""
+        import calendar
+        n = self.n
+        year = max(2000, min(2099, n['year']))
+        month = max(1, min(12, n['month']))
+        day = max(1, min(calendar.monthrange(year, month)[1], n['day']))
+        def at(h, m, extra=0):
+            return time.mktime((year, month, day + extra, max(0, min(23, h)), max(0, min(59, m)), 0, 0, 0, -1))
+        start, stop = at(n['sh'], n['sm']), at(n['eh'], n['em'])
+        if stop <= start:
+            stop = at(n['eh'], n['em'], 1)
+        return start, stop
+
+    # -- remote control --------------------------------------------------------
+    def handle(self, action):
+        ctl = self.ctls.get(self.focus, {})
+        kind = ctl.get('type', '').lower()
+        if action == 'back':
+            self._done(False)
+            return True
+        if action == 'ok':
+            if kind == 'checkmark':
+                self.checks[self.focus] = not self.checks[self.focus]
+            elif self.focus == '12':
+                self._done(True)
+            else:
+                self._goto(ctl.get('down'))
+            return True
+        if action in ('pageup', 'pagedown'):
+            return True
+        target = ctl.get(action, '')
+        if kind in ('spincontrol', 'selectbutton') and action in ('left', 'right') and (target == self.focus or kind == 'selectbutton'):
+            self._spin(1 if action == 'right' else -1)
+        elif target in self.ctls:
+            self._goto(target)
+        return True
+
+    def _goto(self, target):
+        if target in self.ctls:
+            self.focus = target
+            self.buffer = ''
+
+    def _spin(self, step):
+        if self.focus == '13' and self.channels:
+            self.channel_index = (self.channel_index + step) % len(self.channels)
+            self.channel_changed = True
+        elif self.focus == '10':
+            self.after_index = (self.after_index + step) % len(self.after_keys)
+
+    def digit(self, d):
+        spec = self.NUM_FIELDS.get(self.focus)
+        if not spec:
+            return False
+        name, digits = spec
+        self.buffer = (self.buffer + str(d))[-digits:]
+        self.n[name] = int(self.buffer)
+        if len(self.buffer) >= digits:
+            self._goto(self.ctls[self.focus].get('right'))
+        return True
+
+    def _done(self, ok):
+        if self.on_done:
+            self.on_done(ok)
+
+
 class OSDTimeline:
     """The timeline window: channels as rows, programmes as cells on a two hour
     time axis. DVBViewer draws that grid itself and takes only positions, fonts
@@ -1334,6 +1533,7 @@ class OSDOverlay(QWidget):
         self.picture = None  # QPixmap shown on the 'picture' layer
         self.thumb = None    # live-picture snapshot for windows with a video window
         self.dynamic = None  # callable -> extra placeholder values (colour button captions)
+        self.dialog = None   # OSDTimerDialog drawn on the 'dialog' layer, above the screen
         self.opacity = 1.0  # user setting: how see-through the whole OSD is
         self.notice_text = ''
         self.values = {}
@@ -1414,7 +1614,7 @@ class OSDOverlay(QWidget):
             return
         painter = QPainter(self)
         painter.setOpacity(self.opacity)
-        for key in list(self.layers):
+        for key in sorted(self.layers, key=lambda k: 2 if k == 'dialog' else (1 if k == 'notice' else 0)):
             if key == 'notice':
                 self._paint_notice(painter)
             elif key == 'picture':
@@ -1430,6 +1630,10 @@ class OSDOverlay(QWidget):
                 if self.screen is not None:
                     render(painter, self.skin, getattr(self.screen, 'window_key', self.screen.key), {**self.values, **self.screen.values, **(self.dynamic() if self.dynamic else {})},
                            self.width(), self.height(), self.screen, self.thumb)
+            elif key == 'dialog':
+                if self.dialog is not None:
+                    render(painter, self.skin, 'timerdialog', {**self.values, **self.dialog.values},
+                           self.width(), self.height(), self.dialog)
             else:
                 render(painter, self.skin, key, self.values, self.width(), self.height())
         painter.end()
