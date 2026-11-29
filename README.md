@@ -102,11 +102,19 @@ Default keys: `Ctrl+D` OSD menu, `Ctrl+G` channel EPG, `E` EPG window, `K` chann
 `Ctrl+O` favourites, `Enter`/`Backspace` OK/back, arrow keys navigate, `Ctrl+E` / `Ctrl+I` /
 `Ctrl+T` / `Ctrl+M` the red / green / yellow / blue buttons, `M` mute, `+`/`-` channel up/down,
 `PgDown`/`PgUp` next/previous favourite, `Shift+1`...`Shift+0` favourite 1-10, `0`-`9` direct
-channel entry, `Space` pause, `X` stop, `R` local recording, `Shift+Left`/`Shift+Right` jump
+channel entry, `Space` pause, `X` stop, `R` or `Ctrl+R` record, `Shift+Left`/`Shift+Right` jump
 30 s, `P` aspect ratio, `F` or `Alt+Enter` fullscreen. The volume keys of the keyboard and
 `Esc` (back), `Ctrl+P` (pause) work in addition to the profile. Commands for opening single OSD windows
 (*OSD Timeline*, *OSD Timer*, *OSD Recordings*, *OSD Videos*, *OSD Music*, *OSD Pictures*,
 *OSD HTPC Menu*) have no key by default.
+
+Recording: the red *Record* button (timeline with a programme selected, channel EPG) and the
+`Record` key (`R` / `Ctrl+R`, also in the channel list - with `Right` you can pick a programme in
+the list first - and while watching) open a *New timer* window for the programme: channel, date, start and end
+can be changed, `OK` starts the recording. A programme that is running now is recorded locally with
+ffmpeg into the recordings folder (and stops at the end time); a programme in the future is
+scheduled on the Tvheadend server. Pressing the key again during a local recording stops it.
+If the server refuses a timer, the reason is shown and written to `tvhviewer.log`.
 
 Coloured buttons: the captions come from the skin, the function depends on the window.
 Blue opens the OSD menu (in the channel list and the file windows it is *Kontext*, a small
