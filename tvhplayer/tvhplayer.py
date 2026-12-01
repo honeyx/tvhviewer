@@ -3852,14 +3852,72 @@ class TVHeadendClient(QMainWindow):
     # -- channel logos ---------------------------------------------------------
     LOGO_RETRY_SECONDS = 7 * 24 * 3600      # a channel without a usable logo is asked again after a week
 
+    @property
+    def logos_dir(self):
+        """The user's own logo pictures (e.g. DVBViewer's Images/logos), named after the channels"""
+        try:                                   # 'logos', 'Logos', 'LOGOS' ... (Linux cares about the case)
+            for name in sorted(os.listdir(self.config_dir)):
+                if name.lower() == 'logos' and os.path.isdir(os.path.join(self.config_dir, name)):
+                    return os.path.join(self.config_dir, name)
+        except OSError:
+            pass
+        return os.path.join(self.config_dir, 'logos')
+
     def _logo_base(self, channel):
-        return os.path.join(self.config_dir, 'logos', str(channel.get('uuid') or ''))
+        """Logos fetched from Tvheadend are kept apart from the user's own folder"""
+        return os.path.join(self.config_dir, 'logocache', str(channel.get('uuid') or ''))
+
+    @staticmethod
+    def _logo_key(text):
+        """Name reduced to lower-case letters and digits, accents removed, so 'Das Erste HD' = 'das_erste hd'"""
+        import unicodedata
+        text = unicodedata.normalize('NFKD', str(text)).casefold()
+        return ''.join(ch for ch in text if ch.isalnum() and not unicodedata.combining(ch))
+
+    def _logo_index(self):
+        index = {}
+        for dirpath, _dirs, files in os.walk(self.logos_dir):
+            for name in sorted(files):
+                stem, ext = os.path.splitext(name)
+                if ext.lower() in ('.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp'):
+                    path = os.path.join(dirpath, name)
+                    index.setdefault('=' + stem.casefold(), path)       # the exact file name wins over look-alikes
+                    index.setdefault(self._logo_key(stem), path)
+        return index
+
+    def _match_logo(self, index, name):
+        """Logo file for a channel name: exact, without a '(xyz)' suffix, with/without 'HD'"""
+        base = re.sub(r'\s*[\(\[][^\)\]]*[\)\]]\s*', ' ', name or '').strip()
+        for text in (name, base):
+            if text and '=' + text.casefold() in index:
+                return index['=' + text.casefold()]
+        keys = []
+        for text in (name, base):
+            key = self._logo_key(text)
+            keys.append(key)
+            if key.endswith('hd'):
+                keys.append(key[:-2])
+            else:
+                keys.append(key + 'hd')
+        return next((index[k] for k in keys if k and k in index), '')
 
     def _apply_logos(self):
-        """Point every channel at its cached logo file ('' = none yet)"""
+        """Point every channel at its logo file: the user's folder first, then Tvheadend's ('' = none yet)"""
+        index = self._logo_index()
+        matched = 0
         for channel in self.channels:
-            path = self._logo_base(channel) + '.img'
-            channel['logo'] = path if channel.get('uuid') and os.path.isfile(path) and os.path.getsize(path) > 0 else ''
+            path = self._match_logo(index, channel.get('name', '')) if index else ''
+            if path:
+                matched += 1
+            else:
+                cached = self._logo_base(channel) + '.img'
+                if channel.get('uuid') and os.path.isfile(cached) and os.path.getsize(cached) > 0:
+                    path = cached
+            channel['logo'] = path
+        if not getattr(self, '_logo_logged', False):
+            self._logo_logged = True
+            self._log(f"channel logos: {matched} of {len(self.channels)} channels matched in {self.logos_dir} "
+                      f"({len(index) // 2} pictures there)")
 
     @staticmethod
     def _logo_urls(base_url, channel):
@@ -3878,13 +3936,25 @@ class TVHeadendClient(QMainWindow):
     def _start_logo_fetch(self, base_url, auth):
         todo = []
         now = time.time()
+        have = no_url = waiting = 0
         for channel in self.channels:
-            if not channel.get('uuid') or channel.get('logo'):
+            if not channel.get('uuid'):
+                continue
+            if channel.get('logo'):
+                have += 1
                 continue
             urls = self._logo_urls(base_url, channel)
+            if not urls:
+                no_url += 1
             marker = self._logo_base(channel) + '.none'
             if urls and not (os.path.isfile(marker) and now - os.path.getmtime(marker) < self.LOGO_RETRY_SECONDS):
                 todo.append((channel.get('uuid'), self._logo_base(channel), urls))
+            elif urls:
+                waiting += 1
+        sample = next((c for c in self.channels if c.get('icon') or c.get('icon_public_url')), {})
+        self._log(f"channel logos: {len(self.channels)} channels, {have} cached, {len(todo)} to fetch, "
+                  f"{no_url} without an icon address from Tvheadend, {waiting} retried later"
+                  + (f"; e.g. icon={sample.get('icon')!r} public={sample.get('icon_public_url')!r}" if sample else ""))
         if not todo:
             return
         threading.Thread(target=self._fetch_logos, args=(todo, auth), daemon=True).start()
@@ -3892,7 +3962,7 @@ class TVHeadendClient(QMainWindow):
     def _fetch_logos(self, todo, auth):
         """Worker thread: download missing logos into <config>/logos/<uuid>.img"""
         from PyQt5.QtGui import QImage
-        os.makedirs(os.path.join(self.config_dir, 'logos'), exist_ok=True)
+        os.makedirs(os.path.join(self.config_dir, 'logocache'), exist_ok=True)
         loaded = 0
         for _uuid, base, urls in todo:
             saved = False
