@@ -1571,7 +1571,8 @@ class KeyMapDialog(QDialog):
         return result
 
 
-def create_server_recording(base, auth, start, stop, channel_uuid, title, description='', event_id=None, log=None):
+def create_server_recording(base, auth, start, stop, channel_uuid, title, description='', event_id=None, log=None,
+                            start_extra=0, stop_extra=0):
     """Schedule a recording on the Tvheadend server. For a programme with an event id the
     server's own "record this event" call is tried first, otherwise (or if it is refused)
     a timer with the given times is created. Returns (ok, message)."""
@@ -1580,11 +1581,13 @@ def create_server_recording(base, auth, start, stop, channel_uuid, title, descri
         if log:
             log(text)
     attempts = []
-    if event_id:
+    if event_id and not (start_extra or stop_extra):      # paddings need a timer of our own
         attempts.append(('create_by_event', {'event_id': event_id, 'config_uuid': ''}))
     conf = {'enabled': True, 'start': int(start), 'stop': int(stop), 'channel': channel_uuid,
             'title': {'eng': title or 'Recording'}, 'description': {'eng': description or ''},
             'comment': 'Scheduled via TVHviewer'}
+    if start_extra or stop_extra:                          # minutes before / after
+        conf.update(start_extra=int(start_extra), stop_extra=int(stop_extra))
     attempts.append(('create', {'conf': json.dumps(conf)}))
     last = ''
     for endpoint, data in attempts:
@@ -1663,6 +1666,7 @@ class TimerDialog(QDialog):
 class TVHeadendClient(QMainWindow):
     serverListReady = pyqtSignal(str, list, str)     # window key, rows, error text
     osdMessage = pyqtSignal(str)                     # notice for the OSD, from worker threads
+    logosReady = pyqtSignal()                        # channel logos were downloaded (worker thread)
 
     def __init__(self):
         super().__init__()
@@ -2471,6 +2475,8 @@ class TVHeadendClient(QMainWindow):
 
             # Keep a copy for other views (e.g. the all-channel EPG guide)
             self.channels = [c['data'] for c in channel_data]
+            self._apply_logos()
+            self._start_logo_fetch(base_url, auth)
             self.rebuild_channels_menu()
             resumed = self.maybe_auto_resume_last_channel()
             self.refresh_epg_cache()
@@ -2834,6 +2840,7 @@ class TVHeadendClient(QMainWindow):
         channel = self.current_channel_data or {}
         values['channelname'] = channel.get('name', '')
         values['channelnr'] = str(channel.get('number') or '')
+        values['channellogo'] = channel.get('logo', '')
 
         # now / next straight from the cached EPG
         events = self.epg_cache['events_by_channel'].get(channel.get('uuid'), [])
@@ -2964,7 +2971,7 @@ class TVHeadendClient(QMainWindow):
             screen.group = 'fav' if favourites else 'tv'
             osdskin.set_language('de' if QLocale.system().language() == QLocale.German else 'en')
             current = (self.current_channel_data or {}).get('uuid')
-            items = [{'label1': f"{c.get('number') or ''}  {c.get('name', '')}".strip(), 'icon': '',
+            items = [{'label1': f"{c.get('number') or ''}  {c.get('name', '')}".strip(), 'icon': c.get('logo', ''),
                       'reserve_icon': True, 'data': c} for c in channels]
             start = next((i for i, c in enumerate(channels) if c.get('uuid') == current), 0)
             screen.lists['2'].set_items(items, start)
@@ -3110,7 +3117,8 @@ class TVHeadendClient(QMainWindow):
                           'label3': desc, 'icon': '', 'data': ev})
         screen.lists['100'].set_items(items, 0)
         screen.values = dict(osdskin.screen_info(self.osd_skin, 'channels'),
-                             channelname=channel.get('name', ''), channelnr=str(channel.get('number') or ''))
+                             channelname=channel.get('name', ''), channelnr=str(channel.get('number') or ''),
+                             channellogo=channel.get('logo', ''))
 
     def _osd_after_channel_change(self):
         """+/-, PgUp/PgDn work while the list is open: follow the new channel"""
@@ -3209,7 +3217,8 @@ class TVHeadendClient(QMainWindow):
         if lst and n:
             genre = _epg_text(lst.items[lst.selected]['data'].get('genre', ''))
         screen.values = dict(osdskin.screen_info(self.osd_skin, 'epgchannel'), **{
-            'epg.channelname': screen.epg_channel.get('name', ''), 'epg.genre': genre, 'epg.logo': '',
+            'epg.channelname': screen.epg_channel.get('name', ''), 'epg.genre': genre, 'epg.logo': screen.epg_channel.get('logo', ''),
+            'channellogo': screen.epg_channel.get('logo', ''),
             'itemcount': f"{lst.selected + 1}/{n}" if n else '0'})
 
     def _osd_timeline_ok(self, channel):
@@ -3565,6 +3574,7 @@ class TVHeadendClient(QMainWindow):
         self._shortcut_cmds = []
         if not getattr(self, '_osd_message_connected', False):
             self.osdMessage.connect(self._notify)
+            self.logosReady.connect(self._logos_updated)
             self._osd_message_connected = True
         handlers = self.keymap_handlers()
         used = {}
@@ -3839,6 +3849,93 @@ class TVHeadendClient(QMainWindow):
         self._osd_context = menu
         menu.popup(corner)
 
+    # -- channel logos ---------------------------------------------------------
+    LOGO_RETRY_SECONDS = 7 * 24 * 3600      # a channel without a usable logo is asked again after a week
+
+    def _logo_base(self, channel):
+        return os.path.join(self.config_dir, 'logos', str(channel.get('uuid') or ''))
+
+    def _apply_logos(self):
+        """Point every channel at its cached logo file ('' = none yet)"""
+        for channel in self.channels:
+            path = self._logo_base(channel) + '.img'
+            channel['logo'] = path if channel.get('uuid') and os.path.isfile(path) and os.path.getsize(path) > 0 else ''
+
+    @staticmethod
+    def _logo_urls(base_url, channel):
+        """Where Tvheadend keeps a channel's picture: its image cache first, then the configured address"""
+        urls = []
+        for key in ('icon_public_url', 'icon'):
+            value = (channel.get(key) or '').strip()
+            if not value:
+                continue
+            if value.startswith(('http://', 'https://')):
+                urls.append(value)
+            elif not value.startswith(('file:', 'picon:')):
+                urls.append(base_url.rstrip('/') + '/' + value.lstrip('/'))
+        return list(dict.fromkeys(urls))
+
+    def _start_logo_fetch(self, base_url, auth):
+        todo = []
+        now = time.time()
+        for channel in self.channels:
+            if not channel.get('uuid') or channel.get('logo'):
+                continue
+            urls = self._logo_urls(base_url, channel)
+            marker = self._logo_base(channel) + '.none'
+            if urls and not (os.path.isfile(marker) and now - os.path.getmtime(marker) < self.LOGO_RETRY_SECONDS):
+                todo.append((channel.get('uuid'), self._logo_base(channel), urls))
+        if not todo:
+            return
+        threading.Thread(target=self._fetch_logos, args=(todo, auth), daemon=True).start()
+
+    def _fetch_logos(self, todo, auth):
+        """Worker thread: download missing logos into <config>/logos/<uuid>.img"""
+        from PyQt5.QtGui import QImage
+        os.makedirs(os.path.join(self.config_dir, 'logos'), exist_ok=True)
+        loaded = 0
+        for _uuid, base, urls in todo:
+            saved = False
+            for url in urls:
+                try:
+                    response = requests.get(url, auth=auth, timeout=8)
+                    data = response.content
+                    if response.status_code != 200 or not data or len(data) > 3_000_000:
+                        continue
+                    if QImage.fromData(data).isNull():          # not a picture Qt can read
+                        continue
+                    with open(base + '.img', 'wb') as handle:
+                        handle.write(data)
+                    saved = True
+                    break
+                except Exception as exc:
+                    self._log(f"logo {url}: {exc}")
+            if saved:
+                loaded += 1
+                if loaded % 15 == 0:
+                    self.logosReady.emit()
+            else:
+                try:
+                    open(base + '.none', 'w').close()
+                except OSError:
+                    pass
+        self._log(f"channel logos: {loaded} of {len(todo)} downloaded")
+        self.logosReady.emit()
+
+    def _logos_updated(self):
+        self._apply_logos()
+        screen = getattr(self, 'osd_screen', None)
+        lists = getattr(screen, 'lists', None) or {}
+        if '2' in lists:
+            for item in lists['2'].items:
+                data = item.get('data')
+                if isinstance(data, dict) and 'logo' in data:
+                    item['icon'] = data['logo']
+            if '100' in lists:
+                self._osd_fill_events()
+        if getattr(self, 'osd_overlay', None) is not None:
+            self.osd_overlay.update()
+
     def _notify(self, text, ms=4000):
         """Message in the status bar and, when an OSD skin is on, on the video"""
         self.statusbar.showMessage(text, 8000)
@@ -3912,7 +4009,8 @@ class TVHeadendClient(QMainWindow):
     def _open_skin_timer(self, event, channel, title, german):
         index = next((i for i, c in enumerate(self.channels) if c.get('uuid') == channel.get('uuid')), 0)
         dialog = osdskin.OSDTimerDialog(self.osd_skin, self.channels, index, title, event['start'], event['stop'],
-                                        german, on_done=lambda ok: self._timer_dialog_done(ok, event, title))
+                                        german, on_done=lambda ok: self._timer_dialog_done(ok, event, title),
+                                        pre=self.config.get('record_pre', 0), post=self.config.get('record_post', 0))
         self.osd_dialog = dialog
         osdskin.set_language('de' if german else 'en')
         if self.osd_overlay is None:
@@ -3939,17 +4037,22 @@ class TVHeadendClient(QMainWindow):
         if dialog.repeat_days():
             self._notify(self._t("Wiederholungen werden noch nicht unterstützt - einmalige Aufnahme",
                                  "Repeating isn't supported yet - recording once"))
-        self._start_timer(channel, None if dialog.channel_changed else event, title, start, stop, dialog.after)
+        pre, post = max(0, min(99, dialog.n['pre'])), max(0, min(99, dialog.n['post']))
+        if (pre, post) != (self.config.get('record_pre', 0), self.config.get('record_post', 0)):
+            self.config['record_pre'], self.config['record_post'] = pre, post     # remembered for next time
+            self.save_config()
+        self._start_timer(channel, None if dialog.channel_changed else event, title, start, stop, dialog.after,
+                          pre, post)
 
-    def _start_timer(self, channel, event, title, start, stop, after):
+    def _start_timer(self, channel, event, title, start, stop, after, pre=0, post=0):
         if stop <= time.time():
             self._notify(self._t("Die Zeit liegt in der Vergangenheit", "That time is in the past"))
             return
         if start <= time.time():
-            self._record_locally(channel, title, stop, after)
+            self._record_locally(channel, title, stop + post * 60, after)
         else:
             same = bool(event) and (int(start), int(stop)) == (int(event['start']), int(event['stop']))
-            self._record_on_server(channel, event if same else None, title, start, stop)
+            self._record_on_server(channel, event if same else None, title, start, stop, pre, post)
             if after != 'none':
                 self._notify(self._t("„Danach“ gilt nur für lokale Aufnahmen", "'After' only applies to local recordings"))
 
@@ -4007,7 +4110,7 @@ class TVHeadendClient(QMainWindow):
                 except Exception as e:
                     self._notify(f"{command[0]}: {e}")
 
-    def _record_on_server(self, channel, event, title, start, stop):
+    def _record_on_server(self, channel, event, title, start, stop, pre=0, post=0):
         try:
             base, auth = self._server_base()
         except Exception:
@@ -4018,7 +4121,8 @@ class TVHeadendClient(QMainWindow):
 
         def work():
             ok, error = create_server_recording(base, auth, start, stop, channel.get('uuid'), title, desc,
-                                                (event or {}).get('eventId'), log=self._log)
+                                                (event or {}).get('eventId'), log=self._log,
+                                                start_extra=pre, stop_extra=post)
             self.osdMessage.emit(ok_text if ok else "Tvheadend: " + error)
         threading.Thread(target=work, daemon=True).start()
 
