@@ -19,10 +19,8 @@ See [NOTICE.md](NOTICE.md) for full credits and a summary of what changed in thi
   Kodi Path): live TV pauses while Kodi runs and resumes when it closes
 - Optional on-screen display (OSD) drawn from skins you provide yourself, with
   Media Center style keys (see below)
-- Channel logos: fetched from Tvheadend in the background (its image cache or the
-  address set on the channel) and kept in `logos/` inside the config folder; shown
-  in the OSD channel list, timeline and wherever a skin uses `#channellogo`.
-  Channels without a usable logo are asked again after a week
+- Channel logos in the OSD (channel list, timeline, skins using `#channellogo`),
+  read from a folder of pictures you copy in yourself (see "Channel logos" below)
 - Server status, tuner signal strength, and video/audio format shown
   in the status bar
 - Cross-platform (Linux x86_64 and arm64, Windows) — this fork has mainly been
@@ -90,6 +88,25 @@ their respective owners.
 
 Skins have their own licence (some are free, some are not): TVHviewer does not ship any, so
 check the licence of a skin before you use or pass it on.
+
+### Channel logos
+
+TVHviewer does not ship any logos and does not download them from the internet.
+Copy a folder of channel pictures into the config folder yourself, for example the
+`Images/logos` folder of a DVBViewer installation:
+
+- Linux: `~/.config/tvhplayer/logos/`
+- Windows: `%APPDATA%\TVHplayer\logos\`
+
+The folder may also be called `Logos`; subfolders are read too. Pictures are
+matched by file name (`tvn hd.png`, `das erste.png`, ...): case, accents, a suffix like
+`(pol)` and a trailing `HD` don't matter. Channels without a matching file just show no
+logo - rename a picture so that it contains the channel name to fix that. On start,
+`tvhviewer.log` says how many channels were matched. If you have set channel icons in
+Tvheadend itself, those are used as a fallback for channels without a match
+(cached in `logocache/`).
+
+Logo packs are not part of this repository; check the licence of the pictures you use.
 
 ### Keys, remote control and `.remote` profiles
 
