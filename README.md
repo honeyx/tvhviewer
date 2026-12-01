@@ -19,6 +19,10 @@ See [NOTICE.md](NOTICE.md) for full credits and a summary of what changed in thi
   Kodi Path): live TV pauses while Kodi runs and resumes when it closes
 - Optional on-screen display (OSD) drawn from skins you provide yourself, with
   Media Center style keys (see below)
+- Channel logos: fetched from Tvheadend in the background (its image cache or the
+  address set on the channel) and kept in `logos/` inside the config folder; shown
+  in the OSD channel list, timeline and wherever a skin uses `#channellogo`.
+  Channels without a usable logo are asked again after a week
 - Server status, tuner signal strength, and video/audio format shown
   in the status bar
 - Cross-platform (Linux x86_64 and arm64, Windows) — this fork has mainly been
@@ -117,7 +121,9 @@ Move with the arrow keys (the skin's own navigation), `Left`/`Right` change the 
 the recording, `Backspace` cancels. A programme that is running now is recorded locally with ffmpeg
 into the recordings folder and stops at the end time; then *After* is carried out (none, playback off,
 quit the viewer, standby, hibernate, shut down). A programme in the future is scheduled on the
-Tvheadend server (*After* and repeating weekdays are not supported there yet). Pressing the key
+Tvheadend server (*After* and repeating weekdays are not supported there yet). Skins that have the fields
+also offer *lead-in* / *run-on* minutes (remembered for next time): the server timer starts earlier and a
+local recording stops later. Pressing the key
 again during a local recording stops it. If the server refuses a timer, the reason is shown and
 written to `tvhviewer.log`.
 
