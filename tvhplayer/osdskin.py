@@ -364,6 +364,16 @@ def _percent(value):
         return 0.0
 
 
+def _draw_fit(painter, target, pix):
+    """Picture inside target with its proportions kept (channel logos come in all shapes)"""
+    box = QRectF(target)
+    if pix.width() > 0 and pix.height() > 0 and box.width() > 0 and box.height() > 0:
+        scale = min(box.width() / pix.width(), box.height() / pix.height())
+        w, h = pix.width() * scale, pix.height() * scale
+        box = QRectF(box.x() + (box.width() - w) / 2, box.y() + (box.height() - h) / 2, w, h)
+    painter.drawPixmap(box, pix, QRectF(pix.rect()))
+
+
 def _draw_image(painter, skin, ctl, values, rect):
     texture = expand(ctl.get('texture', ''), values)
     pix = skin.pixmap(texture)
@@ -371,7 +381,10 @@ def _draw_image(painter, skin, ctl, values, rect):
         target = QRectF(rect)
         if target.width() <= 0 or target.height() <= 0:
             target = QRectF(rect.x(), rect.y(), pix.width(), pix.height())
-        painter.drawPixmap(target, pix, QRectF(pix.rect()))
+        if os.path.isabs(texture):                       # a downloaded channel logo
+            _draw_fit(painter, target, pix)
+        else:
+            painter.drawPixmap(target, pix, QRectF(pix.rect()))
     elif ctl.get('graphicstyp', '').lower() in ('rectangle', 'gradient_rectangle', 'roundrect', 'gradient_roundrect') \
             and ctl.get('color'):
         color = parse_color(ctl['color'])
@@ -756,8 +769,7 @@ def _draw_list(painter, skin, ctl, lst, focused):
         if iw and ih and (pix is not None or item.get('reserve_icon')):
             icon_x = _num(ctl, 'iconoffsetx', 0)
             if pix is not None:
-                painter.drawPixmap(QRectF(row_rect.x() + icon_x, row_rect.y() + _num(ctl, 'iconoffsety', 0), iw, ih),
-                                   pix, QRectF(pix.rect()))
+                _draw_fit(painter, QRectF(row_rect.x() + icon_x, row_rect.y() + _num(ctl, 'iconoffsety', 0), iw, ih), pix)
             icon_shift = icon_x + iw   # the first text column starts behind the icon / its reserved space
         # up to three text columns: 1 = title/name, 2 = time/number, 3 = description
         for n, suffix in ((1, ''), (2, '2'), (3, '3')):
@@ -1504,8 +1516,7 @@ def _draw_timeline_grid(painter, skin, screen, panel):
         # logo (when known) and channel name
         logo_pix = skin.pixmap(channel.get('logo', ''))
         if logo_pix is not None:
-            painter.drawPixmap(QRectF(_num(logo, 'x'), top, _num(logo, 'width'), _num(logo, 'height')),
-                               logo_pix, QRectF(logo_pix.rect()))
+            _draw_fit(painter, QRectF(_num(logo, 'x'), top, _num(logo, 'width'), _num(logo, 'height')), logo_pix)
         painter.setFont(skin.qfont(name.get('font')))
         painter.setPen(parse_color(name.get('textcolor'), 'FFFFFFFF'))
         label = QRectF(_num(name, 'x'), top + (_num(name, 'y') - _num(logo, 'y')), _num(name, 'width'), _num(name, 'height'))
