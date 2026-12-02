@@ -1102,7 +1102,8 @@ def _draw_dialog_spin(painter, skin, ctl, rect, dlg, focused):
     Texts (channel, action, after): left/right arrows, then the value."""
     ident = ctl.get('id')
     painter.setFont(_spin_font(skin, ctl, dlg.window))
-    color = parse_color(ctl.get('textselectedcolor') or 'FF45BDFC', 'FF45BDFC') if focused else \
+    is_number = ident in dlg.NUM_FIELDS            # digits keep their normal colour; the arrows show the focus
+    color = parse_color(ctl.get('textselectedcolor') or 'FF45BDFC', 'FF45BDFC') if (focused and not is_number) else \
         parse_color(ctl.get('textcolor') or 'FFFFFFFF', 'FFFFFFFF')
     painter.setPen(color)
     fm = painter.fontMetrics()
@@ -1178,7 +1179,7 @@ def _draw_dialog_control(painter, skin, ctl, ctype, rect, values, dlg):
             _draw_image(painter, skin, dict(image), values, QRectF(rect))
         label = _sub(ctl, 'buttonlabel') or {}
         painter.setFont(skin.qfont(label.get('font') or ctl.get('font')))
-        painter.setPen(_dialog_font_color(label, focused, label.get('disabledcolor') or 'FFFFFFFF'))
+        painter.setPen(_dialog_font_color(label, False, 'FFFFFFFF'))      # 'disabledcolor' (red in some skins) is not the normal colour   # focus shows in the field's image, not in the digits
         painter.drawText(rect, int(Qt.AlignCenter), dlg.num_text(ident))
         return True
     if ctype == 'checkmark':
