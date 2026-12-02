@@ -89,6 +89,10 @@ their respective owners.
 Skins have their own licence (some are free, some are not): TVHviewer does not ship any, so
 check the licence of a skin before you use or pass it on.
 
+The home menu leaves out entries that make no sense for a Tvheadend client: *CAM Menu*
+(Tvheadend descrambles the streams itself), *Infos* and *Media Server* (DVBViewer's own
+server). In fullscreen the mouse pointer hides after a few seconds without movement.
+
 ### Channel logos
 
 TVHviewer does not ship any logos and does not download them from the internet.
@@ -175,8 +179,10 @@ Text="Kodi" ID="-3" Parent="0">` entry with `<Image>home_kodi.png</Image>` and
 choose, `Enter` runs or opens a sub menu, `Backspace` goes back / closes.
 Entries for windows that are not built yet say so.
 
-Settings → *Video / Recordings / Pictures / Music Folder...* set where those
-files are; a network path works as well (`\\\\server\\share` on Windows, a
+Settings → *Video / Recordings / Pictures / Music Folders...* set where those
+files are. Each can have several folders (for example one per NAS): the file list
+then starts with the list of them, and `Backspace` goes back up to it. The first
+folder is where local recordings are saved. A network path works as well (`\\\\server\\share` on Windows, a
 mounted share such as `/mnt/nas/...` on Linux). The matching menu entries (and the File menu)
 open a skinned file list: `Up`/`Down`/`PgUp`/`PgDn` move, `Enter` plays a file,
 shows a picture (`Left`/`Right` for the next one) or opens a folder, `Backspace`
