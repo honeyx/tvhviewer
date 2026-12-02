@@ -1246,6 +1246,9 @@ def write_remote_file(path, keymap, template=None):
     tree.write(path, encoding='utf-8', xml_declaration=True)
 
 
+# DVBViewer menu entries that make no sense for a Tvheadend client: CAM Menu (Tvheadend descrambles),
+# System Info (only the disk space was of use), DVBViewer Media Server
+HIDDEN_MENU_IDS = {'15', '3000', '25'}
 MENU_TEXT_DE = {'Program': 'Sender-EPG', 'Channels': 'Senderliste', 'CAM Menu': 'CAM Menü',
                 'Recordings': 'Aufnahmen', 'Timer': 'Timer', 'Clock': 'Uhr', 'TimeLine': 'Timeline',
                 "What's now": 'EPG zur Zeit', 'theMovies': 'Videos', 'Kodi': 'Kodi',
@@ -1280,10 +1283,10 @@ MEDIA_EXTENSIONS = VIDEO_EXTENSIONS + AUDIO_EXTENSIONS
 SERVER_LISTS = {'serverrecs': ('recordings', 'grid_finished'), 'timer': ('timer', 'grid_upcoming')}
 
 FILE_WINDOWS = {
-    'videos': ('video_path', 'Video Folder', VIDEO_EXTENSIONS),
-    'recordings': ('recordings_path', 'Recordings Folder', VIDEO_EXTENSIONS),
-    'pictures': ('pictures_path', 'Pictures Folder', IMAGE_EXTENSIONS),
-    'music': ('music_path', 'Music Folder', AUDIO_EXTENSIONS),
+    'videos': ('video_path', 'Video Folders', VIDEO_EXTENSIONS),
+    'recordings': ('recordings_path', 'Recordings Folders', VIDEO_EXTENSIONS),
+    'pictures': ('pictures_path', 'Pictures Folders', IMAGE_EXTENSIONS),
+    'music': ('music_path', 'Music Folders', AUDIO_EXTENSIONS),
 }
 
 
@@ -2083,14 +2086,14 @@ class TVHeadendClient(QMainWindow):
         kodi_path_action.triggered.connect(self.set_kodi_path)
         settings_menu.addAction(kodi_path_action)
 
-        video_folder_action = QAction("Video Folder...", self)
+        video_folder_action = QAction("Video Folders...", self)
         video_folder_action.triggered.connect(lambda: self.set_media_folder('videos'))
         settings_menu.addAction(video_folder_action)
-        rec_folder_action = QAction("Local Recordings Folder...", self)
+        rec_folder_action = QAction("Local Recordings Folders...", self)
         rec_folder_action.triggered.connect(lambda: self.set_media_folder('recordings'))
         settings_menu.addAction(rec_folder_action)
 
-        for key, label in (('pictures', "Pictures Folder..."), ('music', "Music Folder...")):
+        for key, label in (('pictures', "Pictures Folders..."), ('music', "Music Folders...")):
             action = QAction(label, self)
             action.triggered.connect(lambda checked=False, k=key: self.set_media_folder(k))
             settings_menu.addAction(action)
@@ -2922,10 +2925,11 @@ class TVHeadendClient(QMainWindow):
             self.close_osd_window()      # same key again = toggle off
             return
         if key in FILE_WINDOWS:
-            root = self.media_folder(key)
-            if not root:
+            roots = self.media_folders(key)
+            if not roots:
                 self._osd_notice("Set the folder first (Settings -> %s...)" % FILE_WINDOWS[key][1])
                 return
+            root = roots[0] if len(roots) == 1 else ''       # several folders: the window starts with their list
         self._osd_mode = mode
         if key == 'timeline':
             if not self.channels:
@@ -2956,6 +2960,7 @@ class TVHeadendClient(QMainWindow):
         elif key in FILE_WINDOWS:
             screen = osdskin.OSDScreen(self.osd_skin, key, on_ok=self._osd_file_ok)
             screen.root = screen.folder = root
+            screen.roots = roots
             self.osd_screen = screen
             self._osd_fill_files()
         elif key == 'channels':
@@ -2979,6 +2984,7 @@ class TVHeadendClient(QMainWindow):
             self._osd_fill_events()
         elif key == 'home':
             entries = osdskin.load_menu_entries(osdskin.ensure_windowdef(self.osd_skins_dir))
+            entries = [e for e in entries if e.get('id') not in HIDDEN_MENU_IDS and e.get('parent') not in HIDDEN_MENU_IDS]
             german = QLocale.system().language() == QLocale.German
             names = MENU_TEXT_DE if german else MENU_TEXT_EN
             for entry in entries:
@@ -3085,7 +3091,7 @@ class TVHeadendClient(QMainWindow):
                 self.osd_overlay.update()
         elif action == 'back' and getattr(screen, 'folder', None) and \
                 os.path.normpath(screen.folder) != os.path.normpath(screen.root):
-            screen.folder = os.path.dirname(os.path.normpath(screen.folder))
+            screen.folder = self._osd_folder_up(screen.folder)
             self._osd_fill_files()
             self._touch_osd()
             if self.osd_overlay is not None:
@@ -3318,26 +3324,48 @@ class TVHeadendClient(QMainWindow):
         self.close_osd_window()
         self.play_media_file('%s/dvrfile/%s' % (url, item['data']['uuid']))
 
+    def media_paths(self, key):
+        """Folders configured for a file window, as typed (several are possible: e.g. more than one NAS)"""
+        cfg_key = FILE_WINDOWS[key][0]
+        paths = self.config.get(cfg_key + 's')
+        if not isinstance(paths, list):
+            single = self.config.get(cfg_key, '')
+            if key == 'recordings' and not single:
+                single = self.config.get('recording_path', '')
+            paths = [single] if single else []
+        return [p.strip() for p in paths if isinstance(p, str) and p.strip()]
+
+    def media_folders(self, key):
+        """The configured folders that can be reached right now (network paths resolved)"""
+        found = []
+        for path in self.media_paths(key):
+            resolved = resolve_media_path(path)
+            if resolved and os.path.isdir(resolved) and resolved not in found:
+                found.append(resolved)
+        return found
+
     def media_folder(self, key):
-        """Folder of a file window ('' if unset or not reachable right now)"""
-        path = self.config.get(FILE_WINDOWS[key][0], '')
-        if key == 'recordings' and not path:
-            path = self.config.get('recording_path', '')
-        path = resolve_media_path(path)
-        return path if path and os.path.isdir(path) else ''
+        """First reachable folder of a file window ('' if none)"""
+        folders = self.media_folders(key)
+        return folders[0] if folders else ''
 
     def set_media_folder(self, key):
-        """Dialog for a folder: typed or browsed; network paths work too"""
+        """Dialog for the folder list: add typed or browsed paths (network paths too), remove, reorder"""
         cfg_key, title, _ = FILE_WINDOWS[key]
         dialog = QDialog(self)
         dialog.setWindowTitle(title)
-        dialog.resize(560, 150)
+        dialog.resize(620, 360)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel("Folder (also a network path, e.g. \\\\server\\share\\videos on Windows,\n"
-                                "smb://... in the file manager and then its mounted path, or /mnt/nas/videos):"))
+        layout.addWidget(QLabel("Folders, in this order (also network paths, e.g. \\\\server\\share\\videos on Windows,\n"
+                                "smb://... once opened in the file manager, or /mnt/nas/videos):"))
+        listing = QListWidget()
+        listing.addItems(self.media_paths(key))
+        layout.addWidget(listing)
         row = QHBoxLayout()
-        edit = QLineEdit(self.config.get(cfg_key, ''))
+        edit = QLineEdit()
+        edit.setPlaceholderText("Path to add")
         browse = QPushButton("Browse...")
+        add = QPushButton("Add")
 
         def _browse():
             typed = resolve_media_path(edit.text())
@@ -3345,25 +3373,58 @@ class TVHeadendClient(QMainWindow):
             chosen = QFileDialog.getExistingDirectory(dialog, title, start, QFileDialog.DontUseNativeDialog)
             if chosen:
                 edit.setText(chosen)
+
+        def _add():
+            path = edit.text().strip()
+            if not path:
+                return
+            if not os.path.isdir(resolve_media_path(path)):
+                answer = QMessageBox.question(dialog, title, f"'{path}' can't be reached right now. Add it anyway?\n"
+                                              "(smb:// addresses work once the share is open in the file manager.)")
+                if answer != QMessageBox.Yes:
+                    return
+            if not listing.findItems(path, Qt.MatchExactly):
+                listing.addItem(path)
+            edit.clear()
+
+        def _remove():
+            for item in listing.selectedItems():
+                listing.takeItem(listing.row(item))
+
+        def _move(step):
+            index = listing.currentRow()
+            target = index + step
+            if index >= 0 and 0 <= target < listing.count():
+                item = listing.takeItem(index)
+                listing.insertItem(target, item)
+                listing.setCurrentRow(target)
         browse.clicked.connect(_browse)
+        add.clicked.connect(_add)
+        edit.returnPressed.connect(_add)
         row.addWidget(edit)
         row.addWidget(browse)
+        row.addWidget(add)
         layout.addLayout(row)
+        row2 = QHBoxLayout()
+        for text, handler in (("Remove", _remove), ("Up", lambda: _move(-1)), ("Down", lambda: _move(1))):
+            button = QPushButton(text)
+            button.clicked.connect(handler)
+            row2.addWidget(button)
+        row2.addStretch(1)
+        layout.addLayout(row2)
         box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         box.accepted.connect(dialog.accept)
         box.rejected.connect(dialog.reject)
         layout.addWidget(box)
         if dialog.exec_() != QDialog.Accepted:
             return
-        path = edit.text().strip()
-        if path and not os.path.isdir(resolve_media_path(path)):
-            answer = QMessageBox.question(self, title, f"'{path}' can't be reached right now. Save it anyway?\n"
-                                          "(smb:// addresses work once the share is open in the file manager.)")
-            if answer != QMessageBox.Yes:
-                return
-        self.config[cfg_key] = path
+        if edit.text().strip():                     # typed but not added yet
+            _add()
+        paths = [listing.item(i).text() for i in range(listing.count())]
+        self.config[cfg_key + 's'] = paths
+        self.config[cfg_key] = paths[0] if paths else ''      # first folder: older settings / where recordings go
         self.save_config()
-        self.statusbar.showMessage(f"{title}: {path or '(not set)'}")
+        self.statusbar.showMessage(f"{title}: {', '.join(paths) if paths else '(not set)'}")
 
     def open_media_browser(self, key):
         """File menu: skinned list when a skin is on, plain file dialog otherwise"""
@@ -3384,14 +3445,29 @@ class TVHeadendClient(QMainWindow):
 
     def _osd_fill_files(self):
         screen = self.osd_screen
-        rows = list_media_folder(screen.folder, screen.root, newest_first=(screen.key == 'recordings'),
-                                 extensions=FILE_WINDOWS[screen.key][2])
+        roots = [os.path.normpath(r) for r in getattr(screen, 'roots', [])]
+        if len(roots) > 1 and not screen.folder:          # several folders: first the list of them
+            rows = [{'label1': os.path.basename(r.rstrip('/\\')) or r, 'label2': '', 'label3': r, 'icon': '',
+                     'data': {'dir': r}} for r in roots]
+        else:
+            rows = list_media_folder(screen.folder, screen.root if len(roots) <= 1 else '\0',
+                                     newest_first=(screen.key == 'recordings'),
+                                     extensions=FILE_WINDOWS[screen.key][2])
+            if len(roots) > 1 and rows and rows[0]['data'].get('up'):
+                rows[0]['data']['dir'] = self._osd_folder_up(screen.folder)
         list_id = next(iter(screen.lists), None)
         if list_id is None:
             return
         screen.lists[list_id].set_items(rows, 1 if rows and rows[0]['data'].get('up') and len(rows) > 1 else 0)
         screen.values = dict(osdskin.screen_info(self.osd_skin, screen.key),
                              itemcount=str(len([r for r in rows if not r['data'].get('up')])))
+
+    def _osd_folder_up(self, folder):
+        """Parent folder; from one of several configured folders back to their list ('')"""
+        roots = [os.path.normpath(r) for r in getattr(self.osd_screen, 'roots', [])]
+        if len(roots) > 1 and os.path.normpath(folder) in roots:
+            return ''
+        return os.path.dirname(os.path.normpath(folder))
 
     def _osd_file_ok(self, list_id, item):
         if not item:
@@ -4582,7 +4658,9 @@ class TVHeadendClient(QMainWindow):
 
                 self.showFullScreen()
                 self.setFocus(Qt.OtherFocusReason)
+                self._start_cursor_hiding()
             else:
+                self._stop_cursor_hiding()
                 self.showNormal()
 
                 if getattr(self, '_menubar_was_visible', True):
@@ -4601,6 +4679,42 @@ class TVHeadendClient(QMainWindow):
         except Exception as e:
             print(f"Debug: Error in toggle_fullscreen: {str(e)}")
             print(f"Debug: Traceback: {traceback.format_exc()}")
+
+    CURSOR_IDLE_MS = 2500        # fullscreen: the mouse pointer disappears after this long without moving
+
+    def _start_cursor_hiding(self):
+        from PyQt5.QtGui import QCursor
+        if getattr(self, '_cursor_timer', None) is None:
+            self._cursor_timer = QTimer(self)
+            self._cursor_timer.setInterval(250)
+            self._cursor_timer.timeout.connect(self._cursor_tick)
+        self._cursor_pos, self._cursor_idle, self._cursor_hidden = QCursor.pos(), 0, False
+        self._cursor_timer.start()
+
+    def _stop_cursor_hiding(self):
+        timer = getattr(self, '_cursor_timer', None)
+        if timer is not None:
+            timer.stop()
+        self._show_cursor()
+
+    def _show_cursor(self):
+        if getattr(self, '_cursor_hidden', False):
+            QApplication.restoreOverrideCursor()
+            self._cursor_hidden = False
+
+    def _cursor_tick(self):
+        """Like DVBViewer: hide the pointer in fullscreen when it rests, show it again when it moves"""
+        from PyQt5.QtGui import QCursor
+        pos = QCursor.pos()
+        if pos != self._cursor_pos or QApplication.activePopupWidget() is not None \
+                or QApplication.activeModalWidget() is not None:
+            self._cursor_pos, self._cursor_idle = pos, 0
+            self._show_cursor()
+            return
+        self._cursor_idle += self._cursor_timer.interval()
+        if self._cursor_idle >= self.CURSOR_IDLE_MS and not self._cursor_hidden:
+            QApplication.setOverrideCursor(Qt.BlankCursor)
+            self._cursor_hidden = True
 
     def load_servers(self):
         """Load TVHeadend server configurations"""
