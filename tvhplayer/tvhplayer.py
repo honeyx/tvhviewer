@@ -1767,6 +1767,7 @@ class TVHeadendClient(QMainWindow):
         self._kodi_seen_named = False
         self._kodi_child_exit_at = 0
         self._kodi_resume_channel = None
+        self._kodi_was_fullscreen = False
 
         
         # Add recording indicator variables
@@ -4413,7 +4414,8 @@ class TVHeadendClient(QMainWindow):
                 return
             path = self.config.get('kodi_path', '').strip() or self.default_kodi_path()
 
-        # Leave fullscreen first - otherwise Kodi can end up behind us
+        # Leave fullscreen first - otherwise Kodi can end up behind us; remember it for the way back
+        self._kodi_was_fullscreen = bool(self.is_fullscreen)
         if self.is_fullscreen:
             self._last_fullscreen_toggle = 0  # bypass the double-toggle guard
             self.toggle_fullscreen()
@@ -4426,6 +4428,7 @@ class TVHeadendClient(QMainWindow):
             self._kodi_proc = subprocess.Popen(cmd, **popen_kwargs)
         except Exception as e:
             self.statusbar.showMessage(f"Couldn't start Kodi: {e}")
+            self._restore_fullscreen_after_kodi()
             QMessageBox.warning(self, "Kodi", f"Couldn't start Kodi:\n{e}")
             return
 
@@ -4445,6 +4448,14 @@ class TVHeadendClient(QMainWindow):
         self._kodi_timer = QTimer(self)
         self._kodi_timer.timeout.connect(self._check_kodi)
         self._kodi_timer.start(1000)
+
+    def _restore_fullscreen_after_kodi(self):
+        """Back to the mode TVHviewer was in before Kodi started: fullscreen stays fullscreen, a window a window"""
+        was_fullscreen = getattr(self, '_kodi_was_fullscreen', False)
+        self._kodi_was_fullscreen = False
+        if was_fullscreen and not self.is_fullscreen:
+            self._last_fullscreen_toggle = 0  # bypass the double-toggle guard
+            self.toggle_fullscreen()
 
     def _kodi_named_running(self):
         """True if any process named kodi* exists (needs psutil)"""
@@ -4498,6 +4509,7 @@ class TVHeadendClient(QMainWindow):
         self.kodi_menu_action.setEnabled(True)
         self.raise_()
         self.activateWindow()
+        self._restore_fullscreen_after_kodi()
         channel = self._kodi_resume_channel
         self._kodi_resume_channel = None
         if channel:
