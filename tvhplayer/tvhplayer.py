@@ -3554,6 +3554,9 @@ class TVHeadendClient(QMainWindow):
             self.show_epg_grid()
 
     def change_volume(self, delta):
+        if self._muted and delta > 0:                       # volume up while muted: sound on again, bar shown
+            self._set_muted(False, show=False)
+            self.show_osd('volume', 2500)
         self.volume_slider.setValue(max(0, min(100, self.volume_slider.value() + delta)))
 
     def change_channel(self, delta):
@@ -4855,9 +4858,21 @@ class TVHeadendClient(QMainWindow):
             # Load channels from newly selected server
             self.fetch_channels()
 
+    def _apply_audio(self):
+        """Volume and mute go to VLC. 'Muted' is volume 0 (VLC's own mute flag is never set): after a long
+        silence the flag could stay stuck and the sound did not come back before the channel was re-tuned."""
+        player = self.media_player
+        try:
+            player.audio_set_mute(False)
+            player.audio_set_volume(0 if self._muted else self.volume_slider.value())
+        except Exception as exc:
+            print(f"Debug: audio error: {exc}")
+
     def on_volume_changed(self, value):
         print(f"Debug: Volume changed to {value}")
-        self.media_player.audio_set_volume(value)
+        if self._muted and value > 0:           # turning the volume up ends the mute
+            self._set_muted(False, show=False)
+        self._apply_audio()
         self.show_osd('volume', 2500)
 
     def eventFilter(self, obj, event):
@@ -4885,23 +4900,51 @@ class TVHeadendClient(QMainWindow):
 
     def toggle_mute(self):
         """Toggle audio mute state"""
-        print("Debug: Toggling mute")
-        # Track the state ourselves: VLC's audio_get_mute() returns the old
-        # value (or -1) right after audio_set_mute(), which made both the
-        # button and the OSD show the opposite state.
-        self._muted = not self._muted
-        self.media_player.audio_set_mute(self._muted)
+        self._set_muted(not self._muted)
+
+    def _set_muted(self, muted, show=True):
+        was_muted_for = time.time() - getattr(self, '_muted_since', time.time()) if self._muted else 0
+        self._muted = bool(muted)
+        self._muted_since = time.time()
+        self._apply_audio()
+        if not self._muted and was_muted_for > 30:
+            # long silence: re-select the audio track so the audio chain is rebuilt (video is not interrupted)
+            QTimer.singleShot(250, self._refresh_audio_track)
         self.mute_btn.setChecked(self._muted)
-        
-        if self._muted:  # Switching to muted
+        if self._muted:
             self.mute_btn.setIcon(QIcon(f"{self.icons_dir}/mute.svg"))
             self.mute_btn.setToolTip("Unmute")
-            print("Debug: Audio muted")
-        else:  # Switching to unmuted
+        else:
             self.mute_btn.setIcon(QIcon(f"{self.icons_dir}/unmute.svg"))
             self.mute_btn.setToolTip("Mute")
-            print("Debug: Audio unmuted")
-        self.show_osd('volume', 2500)
+        if not self._muted and self.osd_overlay is not None:
+            self.osd_overlay.hide_layer('mute')          # however the sound came back, the symbol goes
+        if show:
+            self._show_mute_state()
+
+    def _refresh_audio_track(self):
+        try:
+            track = self.media_player.audio_get_track()
+            if track is not None and track >= 0:
+                self.media_player.audio_set_track(track)
+            self._apply_audio()
+        except Exception as exc:
+            print(f"Debug: audio track refresh failed: {exc}")
+
+    def _show_mute_state(self):
+        """Muted: the skin's 'sound off' symbol stays up. Unmuted: it goes away. No volume bar for this."""
+        skin = self.osd_skin
+        window = skin.window('videoinfo') if skin is not None and osdskin is not None else None
+        has_symbol = window is not None and any(c.get('id') == '23' for c in window.controls)
+        if not has_symbol or not self._osd_ready:
+            if self.osd_overlay is not None:
+                self.osd_overlay.hide_layer('mute')
+            self.show_osd('volume', 2500)         # skin without a symbol: the volume bar (shows 0 while muted)
+            return
+        if self._muted:
+            self.show_osd('mute', None)
+        elif self.osd_overlay is not None:
+            self.osd_overlay.hide_layer('mute')
 
     def show_about(self):
         """Show the about dialog"""
