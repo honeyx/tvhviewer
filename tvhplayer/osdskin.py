@@ -33,6 +33,7 @@ WINDOW_FILES = {   # every entry: candidate file names, first existing one wins 
     'epgchannel': ('myepgchannel.xml',),
     'timeline': ('mytvguide.xml',), 'timer': ('myTimer.xml',),
     'timerdialog': ('DialogDateTime.xml',),
+    'videoinfo': ('videoinfo.xml',),            # always-on indicators (only the mute symbol is used)
 }
 
 _TOKEN = re.compile(r'#[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_:]+)*(?:[+-]\d)?')
@@ -408,8 +409,9 @@ def _draw_image(painter, skin, ctl, values, rect):
 
 
 def _draw_label(painter, skin, ctl, values, rect):
-    text = expand(ctl.get('label', ''), values)
-    if text.isdigit():   # window title given as a string-table number
+    raw = (ctl.get('label', '') or '').strip()
+    text = expand(raw, values)
+    if raw.isdigit():    # a string-table number in the skin; a number that came from a #placeholder is just a number
         text = UI_STRINGS[_language].get(text, '')
     if not text or text == '-':
         return
@@ -658,7 +660,7 @@ def render(painter, skin, key, values, width, height, screen=None, thumb=None):
 
 def _render(painter, skin, key, values, width, height, screen=None, thumb=None):
     """Paint OSD window `key` (volume/clock/miniepg) into a width x height area"""
-    window = skin.window(key)
+    window = skin.window('videoinfo' if key == 'mute' else key)
     if window is None:
         return
     painter.save()
@@ -685,6 +687,8 @@ def _render(painter, skin, key, values, width, height, screen=None, thumb=None):
             painter.drawPixmap(QRectF(0, 0, skin.size_x, skin.size_y), backdrop, QRectF(backdrop.rect()))
             painter.restore()
     for ctl in window.controls:
+        if key == 'mute' and ctl.get('id') != '23':      # videoinfo.xml: id 23 is the 'sound off' symbol
+            continue
         if _hidden(ctl, values):
             continue
         ctype = ctl.get('type', '').lower()
