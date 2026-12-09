@@ -1446,21 +1446,220 @@ class ChannelPickerDialog(QDialog):
             super().keyPressEvent(event)
 
 
+class PathPickerDialog(QDialog):
+    """Simple folder / file chooser. Qt's own file dialog builds icons and watches every directory it shows,
+    which crashed the viewer while scrolling through big (NTFS) drives - this one only lists names."""
+    MAX_ENTRIES = 5000
+
+    def __init__(self, parent, title, start, mode, filters='', suggested=''):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(640, 520)
+        self.mode = mode                                   # 'dir' | 'open' | 'save'
+        self.selected = ''
+        self._filters = []
+        for part in [f for f in (filters or '').split(';;') if f.strip()]:
+            name = part.split('(')[0].strip() or part
+            patterns = part[part.find('(') + 1:part.rfind(')')].split() if '(' in part else ['*']
+            self._filters.append((part, patterns or ['*']))
+        layout = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.places = QComboBox()
+        self.places.addItem("Places...")
+        for label, path in self._places():
+            self.places.addItem(label, path)
+        self.places.activated.connect(lambda i: self.places.itemData(i) and self._go(self.places.itemData(i)))
+        up = QPushButton("Up")
+        up.setAutoDefault(False)
+        up.clicked.connect(lambda: self._go(os.path.dirname(self.folder.rstrip('/\\')) or self.folder))
+        self.path_edit = QLineEdit()
+        self.path_edit.returnPressed.connect(lambda: self._go(self.path_edit.text()))
+        top.addWidget(self.places)
+        top.addWidget(up)
+        top.addWidget(self.path_edit, 1)
+        layout.addLayout(top)
+        self.listing = QListWidget()
+        self.listing.itemDoubleClicked.connect(self._activated)
+        self.listing.itemSelectionChanged.connect(self._selection_changed)
+        layout.addWidget(self.listing, 1)
+        self.name_edit = QLineEdit(os.path.basename(suggested) if mode == 'save' else '')
+        if mode == 'save':
+            layout.addWidget(self.name_edit)
+        self.filter_box = QComboBox()
+        for text, _patterns in self._filters:
+            self.filter_box.addItem(text)
+        self.filter_box.currentIndexChanged.connect(lambda _i: self._fill())
+        if mode != 'dir' and self._filters:
+            layout.addWidget(self.filter_box)
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+        ok = buttons.addButton("Select this folder" if mode == 'dir' else ("Save" if mode == 'save' else "Open"),
+                               QDialogButtonBox.AcceptRole)
+        ok.setDefault(True)
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.folder = ''
+        first = start if os.path.isdir(start or '') else os.path.dirname(start or '')
+        self._go(first if first and os.path.isdir(first) else str(Path.home()))
+
+    @staticmethod
+    def _places():
+        places = [("Home", str(Path.home()))]
+        if os.name == 'nt':
+            places += [(f"{c}:\\", f"{c}:\\") for c in 'CDEFGHIJKLMNOPQRSTUVWXYZ' if os.path.isdir(f"{c}:\\")]
+        else:
+            places.append(("/ (root)", '/'))
+            for base in ('/mnt', '/media', f"/run/media/{os.environ.get('USER', '')}"):
+                if os.path.isdir(base):
+                    places.append((base, base))
+                    try:
+                        for name in sorted(os.listdir(base))[:40]:
+                            if os.path.isdir(os.path.join(base, name)):
+                                places.append((f"   {base}/{name}", os.path.join(base, name)))
+                    except OSError:
+                        pass
+        return places
+
+    def _go(self, path):
+        path = resolve_media_path(path) if path else ''
+        if path and os.path.isdir(path):
+            self.folder = os.path.abspath(path)
+            self.path_edit.setText(self.folder)
+            self._fill()
+
+    def _patterns(self):
+        if self.mode == 'dir' or not self._filters:
+            return ['*']
+        return self._filters[max(0, self.filter_box.currentIndex())][1]
+
+    def _fill(self):
+        import fnmatch
+        self.listing.clear()
+        dirs, files = [], []
+        try:
+            with os.scandir(self.folder) as entries:
+                for count, entry in enumerate(entries):
+                    if count >= self.MAX_ENTRIES:
+                        break
+                    try:
+                        (dirs if entry.is_dir() else files).append(entry.name)
+                    except OSError:
+                        continue
+        except OSError as exc:
+            self.listing.addItem(f"(can't read this folder: {exc})")
+            return
+        for name in sorted(dirs, key=str.casefold):
+            item = QListWidgetItem(name + '/')
+            item.setData(Qt.UserRole, os.path.join(self.folder, name))
+            item.setData(Qt.UserRole + 1, True)
+            self.listing.addItem(item)
+        if self.mode != 'dir':
+            patterns = [p.lower() for p in self._patterns()]
+            for name in sorted(files, key=str.casefold):
+                if any(fnmatch.fnmatch(name.lower(), pat) for pat in patterns):
+                    item = QListWidgetItem(name)
+                    item.setData(Qt.UserRole, os.path.join(self.folder, name))
+                    item.setData(Qt.UserRole + 1, False)
+                    self.listing.addItem(item)
+
+    def _selection_changed(self):
+        item = self.listing.currentItem()
+        if item is not None and item.data(Qt.UserRole + 1) is False and self.mode == 'save':
+            self.name_edit.setText(os.path.basename(item.data(Qt.UserRole)))
+
+    def _activated(self, item):
+        path = item.data(Qt.UserRole)
+        if not path:
+            return
+        if item.data(Qt.UserRole + 1):
+            self._go(path)
+        elif self.mode != 'dir':
+            self.selected = path
+            self.accept()
+
+    def _accept(self):
+        item = self.listing.currentItem()
+        if self.mode == 'dir':
+            path = item.data(Qt.UserRole) if (item is not None and item.data(Qt.UserRole + 1)) else self.folder
+            self.selected = path
+        elif self.mode == 'save':
+            name = self.name_edit.text().strip()
+            if not name:
+                return
+            self.selected = os.path.join(self.folder, name)
+        else:
+            if item is None or item.data(Qt.UserRole + 1) is not False:
+                return
+            self.selected = item.data(Qt.UserRole)
+        self.accept()
+
+
+def pick_path(parent, title, start, mode, filters='', suggested=''):
+    """Folder ('dir'), file to open ('open') or file name to save ('save'); '' when cancelled"""
+    dialog = PathPickerDialog(parent, title, start, mode, filters, suggested)
+    return dialog.selected if dialog.exec_() == QDialog.Accepted else ''
+
+
+class KeyCaptureDialog(QDialog):
+    """'Press the key for <command>': takes whatever key (or Ctrl/Alt/Shift combination) is pressed next -
+    also Space, Enter, Tab, Esc and the arrow keys, which a normal edit field would swallow."""
+    MODIFIER_KEYS = (Qt.Key_Shift, Qt.Key_Control, Qt.Key_Alt, Qt.Key_Meta, Qt.Key_AltGr, Qt.Key_unknown, 0)
+
+    def __init__(self, command, current, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Learn key")
+        self.sequence = None                 # QKeySequence; empty = cleared; None = cancelled
+        layout = QVBoxLayout(self)
+        label = QLabel(f"<b>{command}</b><br><br>Now press the key (or combination) for this command.<br>"
+                       f"Currently: {current or '-'}")
+        label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(label)
+        row = QHBoxLayout()
+        for text, handler in (("Clear this key", self._clear), ("Cancel", self.reject)):
+            button = QPushButton(text)
+            button.setFocusPolicy(Qt.NoFocus)          # so that keys (Enter, Space) are not used to press it
+            button.clicked.connect(handler)
+            row.addWidget(button)
+        layout.addLayout(row)
+        self.setFocus()
+
+    def _clear(self):
+        self.sequence = QKeySequence()
+        self.accept()
+
+    def focusNextPrevChild(self, _next):          # Tab / Shift+Tab are keys like the others
+        return False
+
+    def event(self, event):
+        if event.type() == event.ShortcutOverride:
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key in self.MODIFIER_KEYS:
+            return
+        modifiers = int(event.modifiers()) & int(Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)
+        self.sequence = QKeySequence(modifiers | key)
+        self.accept()
+
+
 class KeyMapDialog(QDialog):
-    """Learn keys by pressing them (what a remote / Flirc sends is just keys) and keep them
-    in a .remote profile: open another profile, save under a new name."""
+    """Key bindings: double-click a key field (or select a row and use the buttons), press the key (what a
+    remote / Flirc sends is just keys), save. Profiles are .remote files: open another one, save under a new name."""
 
     def __init__(self, keymap, defaults, parent=None, remote_path=''):
         super().__init__(parent)
         self.setWindowTitle("Keyboard / Remote Keys")
-        self.resize(600, 620)
+        self.resize(640, 660)
         self._defaults = defaults
         self._commands = list(defaults.keys())
         self.remote_path = remote_path
+        self.keys = {c: ['', ''] for c in self._commands}
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Click a field and press the key or key combination (or the remote button).\n"
-                                "A key already used by another command is taken over from it.\n"
-                                "Backspace/Delete clears a field."))
+        layout.addWidget(QLabel("Double-click the key (or the alternative key) of a command and press the new key.\n"
+                                "A key already used by another command is taken over from it."))
         self.file_label = QLabel()
         layout.addWidget(self.file_label)
         self._show_file()
@@ -1468,29 +1667,38 @@ class KeyMapDialog(QDialog):
         self.table.setHorizontalHeaderLabels(['Command', 'Key', 'Alternative key'])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.verticalHeader().setVisible(False)
-        self.table.setSelectionMode(QTableWidget.NoSelection)
-        self.edits = []
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectItems)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
         for row, command in enumerate(self._commands):
-            item = QTableWidgetItem(command)
-            item.setFlags(Qt.ItemIsEnabled)
-            self.table.setItem(row, 0, item)
-            pair = []
-            for col in (1, 2):
-                edit = QKeySequenceEdit()
-                edit.keySequenceChanged.connect(lambda seq, e=edit: self._learned(e, seq))
-                self.table.setCellWidget(row, col, edit)
-                pair.append(edit)
-            self.edits.append(pair)
+            for col in range(3):
+                item = QTableWidgetItem(command if col == 0 else '')
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                self.table.setItem(row, col, item)
+        self.table.cellDoubleClicked.connect(lambda r, c: self.learn(r, c))
         layout.addWidget(self.table)
         self._fill(keymap)
 
+        learn_row = QHBoxLayout()
+        for text, handler in (("Learn key...", lambda: self._learn_selected(1)),
+                              ("Learn alternative...", lambda: self._learn_selected(2)),
+                              ("Clear", self._clear_selected)):
+            button = QPushButton(text)
+            button.setAutoDefault(False)
+            button.clicked.connect(handler)
+            learn_row.addWidget(button)
+        learn_row.addStretch()
+        layout.addLayout(learn_row)
         buttons = QHBoxLayout()
         open_btn = QPushButton("Open .remote file...")
         open_btn.clicked.connect(self.open_remote)
+        open_btn.setAutoDefault(False)
         save_as_btn = QPushButton("Save as...")
         save_as_btn.clicked.connect(self.save_remote_as)
+        save_as_btn.setAutoDefault(False)
         reset_btn = QPushButton("Defaults")
         reset_btn.clicked.connect(lambda: self._fill(self._defaults))
+        reset_btn.setAutoDefault(False)
         buttons.addWidget(open_btn)
         buttons.addWidget(save_as_btn)
         buttons.addWidget(reset_btn)
@@ -1504,37 +1712,55 @@ class KeyMapDialog(QDialog):
     def _show_file(self):
         self.file_label.setText("Profile: <b>%s</b>" % (os.path.basename(self.remote_path) or '-'))
 
-    def _learned(self, edit, sequence):
-        """QKeySequenceEdit happily records chords like 'Ctrl+K, C'; we only store single
-        keys / combinations, so keep the first chord. The new key then leaves any other field."""
-        if sequence.count() > 1:
-            edit.blockSignals(True)
-            edit.setKeySequence(QKeySequence(sequence[0]))
-            edit.blockSignals(False)
-            sequence = edit.keySequence()
-        if sequence.isEmpty():
+    def _refresh(self):
+        for row, command in enumerate(self._commands):
+            for col in (1, 2):
+                self.table.item(row, col).setText(self.keys[command][col - 1])
+
+    def _learn_selected(self, col):
+        row = self.table.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "Learn key", "Select a command first.")
             return
-        wanted = sequence.toString(QKeySequence.PortableText)
-        for pair in self.edits:
-            for other in pair:
-                if other is not edit and other.keySequence().toString(QKeySequence.PortableText) == wanted:
-                    other.blockSignals(True)
-                    other.clear()
-                    other.blockSignals(False)
+        self.learn(row, col)
+
+    def _clear_selected(self):
+        row, col = self.table.currentRow(), self.table.currentColumn()
+        if row >= 0 and col in (1, 2):
+            self.keys[self._commands[row]][col - 1] = ''
+            self._refresh()
+
+    def learn(self, row, col):
+        """Ask for a key for field (row, col); col 0 (the command name) counts as the main key"""
+        col = col if col in (1, 2) else 1
+        command = self._commands[row]
+        dialog = KeyCaptureDialog(command + ("  (alternative key)" if col == 2 else ""),
+                                  self.keys[command][col - 1], self)
+        if dialog.exec_() != QDialog.Accepted or dialog.sequence is None:
+            return
+        self.assign(row, col, dialog.sequence.toString(QKeySequence.PortableText))
+
+    def assign(self, row, col, text):
+        command = self._commands[row]
+        if text:
+            for other in self._commands:                  # one key, one command
+                for i in (0, 1):
+                    if self.keys[other][i] == text and not (other == command and i == col - 1):
+                        self.keys[other][i] = ''
+        self.keys[command][col - 1] = text
+        self._refresh()
 
     def _fill(self, keymap):
-        for command, pair in zip(self._commands, self.edits):
-            keys = [k.strip() for k in str(keymap.get(command, '')).split(',') if k.strip()]
-            for edit, key in zip(pair, keys + ['', '']):
-                edit.blockSignals(True)
-                edit.setKeySequence(QKeySequence(key))
-                edit.blockSignals(False)
+        for command in self._commands:
+            found = [k.strip() for k in str(keymap.get(command, '')).split(',') if k.strip()]
+            parsed = [QKeySequence(k).toString(QKeySequence.PortableText) for k in found]
+            self.keys[command] = ([k for k in parsed if k] + ['', ''])[:2]
+        self._refresh()
 
     def open_remote(self):
         start = os.path.dirname(self.remote_path) if self.remote_path else str(Path.home())
-        path, _ = QFileDialog.getOpenFileName(self, "Open remote profile", start,
-                                              "Remote profiles (*.remote *.xml);;All Files (*)",
-                                              options=QFileDialog.DontUseNativeDialog)
+        path = pick_path(self, "Open remote profile", start, 'open',
+                         "Remote profiles (*.remote *.xml);;All Files (*)")
         if not path:
             return
         try:
@@ -1552,8 +1778,8 @@ class KeyMapDialog(QDialog):
 
     def save_remote_as(self):
         start = self.remote_path or os.path.join(str(Path.home()), 'default.remote')
-        path, _ = QFileDialog.getSaveFileName(self, "Save remote profile as", start,
-                                              "Remote profiles (*.remote)", options=QFileDialog.DontUseNativeDialog)
+        path = pick_path(self, "Save remote profile as", os.path.dirname(start), 'save',
+                         "Remote profiles (*.remote)", suggested=os.path.basename(start))
         if not path:
             return
         if not os.path.splitext(path)[1]:
@@ -1567,11 +1793,7 @@ class KeyMapDialog(QDialog):
         self._show_file()
 
     def result_keymap(self):
-        result = {}
-        for command, pair in zip(self._commands, self.edits):
-            keys = [e.keySequence().toString(QKeySequence.PortableText) for e in pair]
-            result[command] = ', '.join(k for k in keys if k)
-        return result
+        return {command: ', '.join(k for k in self.keys[command] if k) for command in self._commands}
 
 
 def create_server_recording(base, auth, start, stop, channel_uuid, title, description='', event_id=None, log=None,
@@ -3336,6 +3558,16 @@ class TVHeadendClient(QMainWindow):
             paths = [single] if single else []
         return [p.strip() for p in paths if isinstance(p, str) and p.strip()]
 
+    def media_aliases(self, key):
+        """{normalised reachable folder: alias name} - the names the folders get in the OSD list"""
+        names = self.config.get(FILE_WINDOWS[key][0] + '_aliases')
+        found = {}
+        if isinstance(names, dict):
+            for path, alias in names.items():
+                if isinstance(alias, str) and alias.strip():
+                    found[os.path.normpath(resolve_media_path(path))] = alias.strip()
+        return found
+
     def media_folders(self, key):
         """The configured folders that can be reached right now (network paths resolved)"""
         found = []
@@ -3359,19 +3591,37 @@ class TVHeadendClient(QMainWindow):
         layout = QVBoxLayout(dialog)
         layout.addWidget(QLabel("Folders, in this order (also network paths, e.g. \\\\server\\share\\videos on Windows,\n"
                                 "smb://... once opened in the file manager, or /mnt/nas/videos):"))
+        aliases = self.config.get(cfg_key + '_aliases')
+        aliases = aliases if isinstance(aliases, dict) else {}
         listing = QListWidget()
-        listing.addItems(self.media_paths(key))
+
+        def _put(path, alias=''):
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, path)
+            item.setData(Qt.UserRole + 1, alias)
+            _label(item)
+            listing.addItem(item)
+
+        def _label(item):
+            alias = item.data(Qt.UserRole + 1)
+            item.setText(f"{alias}   -   {item.data(Qt.UserRole)}" if alias else item.data(Qt.UserRole))
+
+        for path in self.media_paths(key):
+            _put(path, aliases.get(path, '') if isinstance(aliases.get(path, ''), str) else '')
         layout.addWidget(listing)
         row = QHBoxLayout()
         edit = QLineEdit()
         edit.setPlaceholderText("Path to add")
+        alias_edit = QLineEdit()
+        alias_edit.setPlaceholderText("Name shown in the OSD (optional)")
+        alias_edit.setMaximumWidth(220)
         browse = QPushButton("Browse...")
         add = QPushButton("Add")
 
         def _browse():
             typed = resolve_media_path(edit.text())
             start = typed if os.path.isdir(typed) else str(Path.home())
-            chosen = QFileDialog.getExistingDirectory(dialog, title, start, QFileDialog.DontUseNativeDialog)
+            chosen = pick_path(dialog, title, start, 'dir')
             if chosen:
                 edit.setText(chosen)
 
@@ -3384,9 +3634,23 @@ class TVHeadendClient(QMainWindow):
                                               "(smb:// addresses work once the share is open in the file manager.)")
                 if answer != QMessageBox.Yes:
                     return
-            if not listing.findItems(path, Qt.MatchExactly):
-                listing.addItem(path)
+            if not any(listing.item(i).data(Qt.UserRole) == path for i in range(listing.count())):
+                _put(path, alias_edit.text().strip())
             edit.clear()
+            alias_edit.clear()
+
+        def _set_alias():
+            item = listing.currentItem()
+            if item is None:
+                QMessageBox.information(dialog, title, "Select a folder in the list first.")
+                return
+            item.setData(Qt.UserRole + 1, alias_edit.text().strip())
+            _label(item)
+
+        def _selected():
+            item = listing.currentItem()
+            if item is not None:
+                alias_edit.setText(item.data(Qt.UserRole + 1) or '')
 
         def _remove():
             for item in listing.selectedItems():
@@ -3402,10 +3666,19 @@ class TVHeadendClient(QMainWindow):
         browse.clicked.connect(_browse)
         add.clicked.connect(_add)
         edit.returnPressed.connect(_add)
+        listing.currentItemChanged.connect(lambda *_: _selected())
         row.addWidget(edit)
         row.addWidget(browse)
         row.addWidget(add)
         layout.addLayout(row)
+        row_alias = QHBoxLayout()
+        row_alias.addWidget(QLabel("Name (alias) for the folder:"))
+        row_alias.addWidget(alias_edit)
+        set_alias = QPushButton("Apply to selected folder")
+        set_alias.clicked.connect(_set_alias)
+        row_alias.addWidget(set_alias)
+        row_alias.addStretch(1)
+        layout.addLayout(row_alias)
         row2 = QHBoxLayout()
         for text, handler in (("Remove", _remove), ("Up", lambda: _move(-1)), ("Down", lambda: _move(1))):
             button = QPushButton(text)
@@ -3421,7 +3694,9 @@ class TVHeadendClient(QMainWindow):
             return
         if edit.text().strip():                     # typed but not added yet
             _add()
-        paths = [listing.item(i).text() for i in range(listing.count())]
+        paths = [listing.item(i).data(Qt.UserRole) for i in range(listing.count())]
+        self.config[cfg_key + '_aliases'] = {listing.item(i).data(Qt.UserRole): listing.item(i).data(Qt.UserRole + 1)
+                                             for i in range(listing.count()) if listing.item(i).data(Qt.UserRole + 1)}
         self.config[cfg_key + 's'] = paths
         self.config[cfg_key] = paths[0] if paths else ''      # first folder: older settings / where recordings go
         self.save_config()
@@ -3439,8 +3714,7 @@ class TVHeadendClient(QMainWindow):
             if not folder:
                 return
         filt = "Files (%s);;All Files (*)" % ' '.join('*' + e for e in FILE_WINDOWS[key][2])
-        chosen, _ = QFileDialog.getOpenFileName(self, "Play", folder, filt,
-                                                options=QFileDialog.DontUseNativeDialog)
+        chosen = pick_path(self, "Play", folder, 'open', filt)
         if chosen:
             self.open_media_file(key, chosen)
 
@@ -3448,8 +3722,9 @@ class TVHeadendClient(QMainWindow):
         screen = self.osd_screen
         roots = [os.path.normpath(r) for r in getattr(screen, 'roots', [])]
         if len(roots) > 1 and not screen.folder:          # several folders: first the list of them
-            rows = [{'label1': os.path.basename(r.rstrip('/\\')) or r, 'label2': '', 'label3': r, 'icon': '',
-                     'data': {'dir': r}} for r in roots]
+            names = self.media_aliases(screen.key)
+            rows = [{'label1': names.get(r, r), 'label2': '', 'label3': '', 'icon': '', 'data': {'dir': r}}
+                    for r in roots]
         else:
             rows = list_media_folder(screen.folder, screen.root if len(roots) <= 1 else '\0',
                                      newest_first=(screen.key == 'recordings'),
@@ -4374,9 +4649,7 @@ class TVHeadendClient(QMainWindow):
 
         def _browse():
             start = os.path.dirname(edit.text().strip()) if edit.text().strip() else str(Path.home())
-            chosen, _ = QFileDialog.getOpenFileName(
-                dialog, "Select Kodi", start, "All Files (*)",
-                options=QFileDialog.DontUseNativeDialog)
+            chosen = pick_path(dialog, "Select Kodi", start, 'open', "All Files (*)")
             if chosen:
                 edit.setText(chosen)
         browse.clicked.connect(_browse)
@@ -5211,13 +5484,8 @@ class TVHeadendClient(QMainWindow):
                     default_dir = str(Path.home())
                 default_path = os.path.join(default_dir, default_filename)
 
-                file_path, _ = QFileDialog.getSaveFileName(
-                    self,
-                    "Save Recording As",
-                    default_path,
-                    "TS Files (*.ts);;MP4 Files (*.mp4);;All Files (*.*)",
-                    options=QFileDialog.DontUseNativeDialog
-                )
+                file_path = pick_path(self, "Save Recording As", default_dir, 'save',
+                                      "TS Files (*.ts);;MP4 Files (*.mp4);;All Files (*)", suggested=default_filename)
             
                 if not file_path:  # User cancelled
                     print("Debug: Recording cancelled - no file selected")
