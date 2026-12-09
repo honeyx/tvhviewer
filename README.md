@@ -181,7 +181,8 @@ Entries for windows that are not built yet say so.
 
 Settings → *Video / Recordings / Pictures / Music Folders...* set where those
 files are. Each can have several folders (for example one per NAS): the file list
-then starts with the list of them, and `Backspace` goes back up to it. The first
+then starts with the list of them, and `Backspace` goes back up to it. Each folder can
+get a name (alias) in the same dialog, e.g. "Film-NAS"; the list then shows that name instead of the path. The first
 folder is where local recordings are saved. A network path works as well (`\\\\server\\share` on Windows, a
 mounted share such as `/mnt/nas/...` on Linux). The matching menu entries (and the File menu)
 open a skinned file list: `Up`/`Down`/`PgUp`/`PgDn` move, `Enter` plays a file,
