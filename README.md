@@ -20,7 +20,7 @@ See [NOTICE.md](NOTICE.md) for full credits and a summary of what changed in thi
 - Optional on-screen display (OSD) drawn from skins you provide yourself, with
   Media Center style keys (see below)
 - Channel logos in the OSD (channel list, timeline, skins using `#channellogo`),
-  read from a folder of pictures you copy in yourself (see "Channel logos" below)
+  taken from Tvheadend or from a folder of your own (see "Channel logos" below)
 - Server status, tuner signal strength, and video/audio format shown
   in the status bar
 - Cross-platform (Linux x86_64 and arm64, Windows) — this fork has mainly been
@@ -95,20 +95,22 @@ server). In fullscreen the mouse pointer hides after a few seconds without movem
 
 ### Channel logos
 
-TVHviewer does not ship any logos and does not download them from the internet.
-Copy a folder of channel pictures into the config folder yourself, for example the
-`Images/logos` folder of a DVBViewer installation:
+TVHviewer does not ship any logos. It uses the ones set up in Tvheadend (Configuration →
+General → Base → *Channel icon/picon settings*, or the *User icon* of a channel) - the same
+ones Kodi shows. They are loaded in the background on start and kept in `logocache/` in the
+config folder. New logos are picked up on the next start, changed pictures within a week;
+delete `logocache/` to load everything again.
+
+For channels without a logo in Tvheadend you can put pictures into a folder of your own, for
+example the `Images/logos` folder of a DVBViewer installation:
 
 - Linux: `~/.config/tvhplayer/logos/`
 - Windows: `%APPDATA%\TVHplayer\logos\`
 
 The folder may also be called `Logos`; subfolders are read too. Pictures are
 matched by file name (`tvn hd.png`, `das erste.png`, ...): case, accents, a suffix like
-`(pol)` and a trailing `HD` don't matter. Channels without a matching file just show no
-logo - rename a picture so that it contains the channel name to fix that. On start,
-`tvhviewer.log` says how many channels were matched. If you have set channel icons in
-Tvheadend itself, those are used as a fallback for channels without a match
-(cached in `logocache/`).
+`(pol)` and a trailing `HD` don't matter. `tvhviewer.log` says on every start how many logos
+came from Tvheadend and how many from the folder.
 
 Logo packs are not part of this repository; check the licence of the pictures you use.
 
