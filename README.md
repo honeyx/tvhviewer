@@ -128,7 +128,7 @@ Default keys: `Ctrl+D` OSD menu, `Ctrl+G` channel EPG, `E` EPG window, `K` chann
 `Ctrl+T` / `Ctrl+M` the red / green / yellow / blue buttons, `M` mute, `+`/`-` channel up/down,
 `PgDown`/`PgUp` next/previous favourite, `Shift+1`...`Shift+0` favourite 1-10, `0`-`9` direct
 channel entry, `Space` pause, `X` stop, `R` or `Ctrl+R` record, `Shift+Left`/`Shift+Right` jump
-30 s, `P` aspect ratio, `F` or `Alt+Enter` fullscreen. The volume keys of the keyboard and
+30 s, `P` aspect ratio, `V` mosaic preview, `F` or `Alt+Enter` fullscreen. The volume keys of the keyboard and
 `Esc` (back), `Ctrl+P` (pause) work in addition to the profile. Commands for opening single OSD windows
 (*OSD Timeline*, *OSD Timer*, *OSD Recordings*, *OSD Videos*, *OSD Music*, *OSD Pictures*,
 *OSD HTPC Menu*) have no key by default.
@@ -201,6 +201,23 @@ available for recordings made by the viewer itself. *EPG now* opens the same win
 channel EPG. The home menu reopens at the entry you used last. Skins whose windows have a small video
 window show the live picture there as a thumbnail (a snapshot once a second). More OSD windows
 (CAM, ...) are work in progress.
+
+### Mosaic preview
+
+`V`, View → *Mosaic Preview* or the OSD menu entry *Mosaic Preview* shows the TV channels of the current
+transponder as small pictures over the live video, with channel and programme name. The pictures are refreshed
+in turn every few seconds. Arrow keys + `Enter` or a mouse click tune a channel, `Backspace`/`Esc` closes.
+Only channels of the same transponder are shown, so no second tuner is used. It needs ffmpeg, and a Tvheadend
+user with admin rights (only those may ask which channels share a transponder). If that user has a limit on
+simultaneous connections, allow at least four. No OSD skin is needed.
+
+### Playing videos: position line, resume
+
+While a video or recording plays, moving the mouse over the picture shows a thin position line at the lower
+edge: click or drag to jump. It disappears after a moment. Settings → *Resume videos at last position*
+(off by default) remembers where each video was left - also when you switch to live TV in between - and continues
+there. A video watched to the end starts from the beginning again. The positions are kept in `positions.json`
+in the config directory.
 
 Unhandled errors and crashes are written to `tvhviewer.log` in the config
 directory - please attach it when reporting a problem.
