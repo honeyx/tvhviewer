@@ -3033,8 +3033,7 @@ class TVHeadendClient(QMainWindow):
 
             # Keep a copy for other views (e.g. the all-channel EPG guide)
             self.channels = [c['data'] for c in channel_data]
-            self._apply_logos()
-            self._start_logo_fetch(base_url, auth)
+            self._start_logo_fetch(base_url, auth)      # (also assigns the logos already there)
             self.rebuild_channels_menu()
             resumed = self.maybe_auto_resume_last_channel()
             self.refresh_epg_cache()
@@ -4794,7 +4793,8 @@ class TVHeadendClient(QMainWindow):
         menu.popup(corner)
 
     # -- channel logos ---------------------------------------------------------
-    LOGO_RETRY_SECONDS = 7 * 24 * 3600      # a channel without a usable logo is asked again after a week
+    LOGO_RETRY_SECONDS = 24 * 3600          # a logo that couldn't be loaded is asked for again after a day
+    LOGO_REFRESH_SECONDS = 7 * 24 * 3600    # loaded ones are renewed after a week (the picture may have changed)
 
     @property
     def logos_dir(self):
@@ -4807,9 +4807,12 @@ class TVHeadendClient(QMainWindow):
             pass
         return os.path.join(self.config_dir, 'logos')
 
-    def _logo_base(self, channel):
-        """Logos fetched from Tvheadend are kept apart from the user's own folder"""
-        return os.path.join(self.config_dir, 'logocache', str(channel.get('uuid') or ''))
+    def _logo_base(self, channel, urls):
+        """Cache file (without extension) of a logo from Tvheadend. Another address there = another file, so a
+        newly assigned logo is noticed."""
+        import hashlib
+        return os.path.join(self.config_dir, 'logocache', '%s-%s' % (
+            channel.get('uuid') or '', hashlib.md5('|'.join(urls).encode('utf-8')).hexdigest()[:10]))
 
     @staticmethod
     def _logo_key(text):
@@ -4846,22 +4849,23 @@ class TVHeadendClient(QMainWindow):
         return next((index[k] for k in keys if k and k in index), '')
 
     def _apply_logos(self):
-        """Point every channel at its logo file: the user's folder first, then Tvheadend's ('' = none yet)"""
+        """Point every channel at its logo file: the one from Tvheadend first, then the user's folder ('' = none)"""
         index = self._logo_index()
-        matched = 0
+        base_url = self._server_base()[0]
+        server = own = 0
         for channel in self.channels:
-            path = self._match_logo(index, channel.get('name', '')) if index else ''
-            if path:
-                matched += 1
-            else:
-                cached = self._logo_base(channel) + '.img'
-                if channel.get('uuid') and os.path.isfile(cached) and os.path.getsize(cached) > 0:
+            path = ''
+            urls = self._logo_urls(base_url, channel)
+            if urls and channel.get('uuid'):
+                cached = self._logo_base(channel, urls) + '.img'
+                if os.path.isfile(cached) and os.path.getsize(cached) > 0:
                     path = cached
+                    server += 1
+            if not path and index:
+                path = self._match_logo(index, channel.get('name', ''))
+                own += bool(path)
             channel['logo'] = path
-        if not getattr(self, '_logo_logged', False):
-            self._logo_logged = True
-            self._log(f"channel logos: {matched} of {len(self.channels)} channels matched in {self.logos_dir} "
-                      f"({len(index) // 2} pictures there)")
+        return server, own
 
     @staticmethod
     def _logo_urls(base_url, channel):
@@ -4878,62 +4882,81 @@ class TVHeadendClient(QMainWindow):
         return list(dict.fromkeys(urls))
 
     def _start_logo_fetch(self, base_url, auth):
-        todo = []
-        now = time.time()
-        have = no_url = waiting = 0
-        for channel in self.channels:
-            if not channel.get('uuid'):
-                continue
-            if channel.get('logo'):
-                have += 1
-                continue
-            urls = self._logo_urls(base_url, channel)
-            if not urls:
-                no_url += 1
-            marker = self._logo_base(channel) + '.none'
-            if urls and not (os.path.isfile(marker) and now - os.path.getmtime(marker) < self.LOGO_RETRY_SECONDS):
-                todo.append((channel.get('uuid'), self._logo_base(channel), urls))
-            elif urls:
-                waiting += 1
-        sample = next((c for c in self.channels if c.get('icon') or c.get('icon_public_url')), {})
-        self._log(f"channel logos: {len(self.channels)} channels, {have} cached, {len(todo)} to fetch, "
-                  f"{no_url} without an icon address from Tvheadend, {waiting} retried later"
-                  + (f"; e.g. icon={sample.get('icon')!r} public={sample.get('icon_public_url')!r}" if sample else ""))
-        if not todo:
+        """Load the logos Tvheadend has for the channels (in the background, only new or outdated ones)"""
+        if getattr(self, '_logo_fetching', False):
             return
-        threading.Thread(target=self._fetch_logos, args=(todo, auth), daemon=True).start()
+        todo, now, no_url, waiting = [], time.time(), 0, 0
 
-    def _fetch_logos(self, todo, auth):
-        """Worker thread: download missing logos into <config>/logos/<uuid>.img"""
+        def younger(path, seconds):
+            return os.path.isfile(path) and now - os.path.getmtime(path) < seconds
+
+        for channel in self.channels:
+            urls = self._logo_urls(base_url, channel)
+            if not urls or not channel.get('uuid'):
+                no_url += 1
+                continue
+            base = self._logo_base(channel, urls)
+            if younger(base + '.none', self.LOGO_RETRY_SECONDS):
+                waiting += 1
+            elif not younger(base + '.img', self.LOGO_REFRESH_SECONDS):
+                todo.append((channel['uuid'], base, urls))
+        server, own = self._apply_logos()
+        sample = next((c for c in self.channels if c.get('icon') or c.get('icon_public_url')), {})
+        self._log(f"channel logos: {len(self.channels)} channels, {server} from Tvheadend, {own} from the logo folder, "
+                  f"{len(todo)} to load, {no_url} without a logo in Tvheadend, {waiting} retried later"
+                  + (f"; e.g. icon={sample.get('icon')!r} public={sample.get('icon_public_url')!r}" if sample else ""))
+        if todo:
+            self._logo_fetching = True
+            threading.Thread(target=self._fetch_logos, args=(todo, auth, base_url.rstrip('/') + '/'), daemon=True).start()
+
+    def _fetch_logos(self, todo, auth, server):
+        """Worker thread: download logos into <config>/logocache"""
         from PyQt5.QtGui import QImage
-        os.makedirs(os.path.join(self.config_dir, 'logocache'), exist_ok=True)
-        loaded = 0
-        for _uuid, base, urls in todo:
-            saved = False
-            for url in urls:
-                try:
-                    response = requests.get(url, auth=auth, timeout=8)
-                    data = response.content
-                    if response.status_code != 200 or not data or len(data) > 3_000_000:
-                        continue
-                    if QImage.fromData(data).isNull():          # not a picture Qt can read
-                        continue
-                    with open(base + '.img', 'wb') as handle:
-                        handle.write(data)
-                    saved = True
-                    break
-                except Exception as exc:
-                    self._log(f"logo {url}: {exc}")
-            if saved:
-                loaded += 1
-                if loaded % 15 == 0:
-                    self.logosReady.emit()
-            else:
-                try:
-                    open(base + '.none', 'w').close()
-                except OSError:
-                    pass
-        self._log(f"channel logos: {loaded} of {len(todo)} downloaded")
+        folder = os.path.join(self.config_dir, 'logocache')
+        loaded, error = 0, ''
+        try:
+            os.makedirs(folder, exist_ok=True)
+            existing = os.listdir(folder)
+            for uuid, base, urls in todo:
+                saved = False
+                for url in urls:
+                    try:
+                        # the Tvheadend password is only for Tvheadend, not for a picture on some other web server
+                        response = requests.get(url, auth=auth if url.startswith(server) else None, timeout=8)
+                        data = response.content
+                        if response.status_code != 200 or not data or len(data) > 3_000_000:
+                            error = f"HTTP {response.status_code}, {len(data or b'')} bytes: {url}"
+                            continue
+                        if QImage.fromData(data).isNull():          # not a picture Qt can read
+                            error = f"not a readable picture: {url}"
+                            continue
+                        with open(base + '.tmp', 'wb') as handle:
+                            handle.write(data)
+                        os.replace(base + '.tmp', base + '.img')
+                        saved = True
+                        break
+                    except Exception as exc:
+                        error = f"{exc}: {url}"
+                if saved:
+                    loaded += 1
+                    for name in existing:                   # the channel's former logos
+                        if name.startswith(uuid) and name != os.path.basename(base) + '.img':
+                            try:
+                                os.remove(os.path.join(folder, name))
+                            except OSError:
+                                pass
+                    if loaded % 15 == 0:
+                        self.logosReady.emit()
+                else:
+                    try:
+                        open(base + '.none', 'w').close()
+                    except OSError:
+                        pass
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            self._logo_fetching = False
+        self._log(f"channel logos: {loaded} of {len(todo)} loaded from Tvheadend" + (f"; last problem: {error}" if error else ""))
         self.logosReady.emit()
 
     def _logos_updated(self):
