@@ -1454,7 +1454,8 @@ class OSDTimeline:
 
 
 def _timeline_cell_images(skin, state):
-    """(body strip, left cap, right cap) of a programme cell from the skin's arrow_*.png images:
+    """(body parts, left cap, right cap) of a cell. Body: the skin's button_*_left / middle / right.png like in
+    DVBViewer, or else the inner edge of the caps (arrow_*.png: the programme continues outside the window).
     state '' = normal, 'light' = running, 'selected' = chosen. None when the skin lacks them."""
     cache = skin.__dict__.setdefault('_cell_images', {})
     if state not in cache:
@@ -1465,8 +1466,31 @@ def _timeline_cell_images(skin, state):
         else:
             # the body repeats the inner edge column of the caps (a 1 px strip, stretched)
             strip = left.copy(left.width() - 1, 0, 1, left.height())
-            cache[state] = (strip, left, right)
+            parts = [skin.pixmap('button%s_%s.png' % (mid, part)) for part in ('left', 'middle', 'right')]
+            cache[state] = (parts if parts[1] is not None else [None, strip, None], left, right)
     return cache[state]
+
+
+def _draw_cell_body(painter, parts, rect):
+    """Stretch left edge / middle / right edge over a cell"""
+    first, middle, last = parts
+    scale = rect.height() / max(1, middle.height())
+    wl = min(rect.width() / 2, first.width() * scale) if first is not None else 0.0
+    wr = min(rect.width() / 2, last.width() * scale) if last is not None else 0.0
+    painter.drawPixmap(QRectF(rect.x() + wl, rect.y(), rect.width() - wl - wr, rect.height()), middle, QRectF(middle.rect()))
+    if wl:
+        painter.drawPixmap(QRectF(rect.x(), rect.y(), wl, rect.height()), first, QRectF(first.rect()))
+    if wr:
+        painter.drawPixmap(QRectF(rect.right() - wr, rect.y(), wr, rect.height()), last, QRectF(last.rect()))
+
+
+def _selected_gradient(rect):
+    """Blue of the chosen cell, for skins without an image for it"""
+    grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+    grad.setColorAt(0, QColor(110, 170, 205))
+    grad.setColorAt(0.5, QColor(60, 120, 160))
+    grad.setColorAt(1, QColor(30, 75, 110))
+    return grad
 
 
 def _draw_timeline_grid(painter, skin, screen, panel):
@@ -1518,12 +1542,20 @@ def _draw_timeline_grid(painter, skin, screen, panel):
     for r in range(screen.rows):
         channel = screen.channel(r - middle)
         top = panel.y() + header + r * row_h
+        marked = r == middle and screen.focus_mode == 'channel'      # the cursor is on the channel column
+        box_x = min(_num(logo, 'x'), _num(name, 'x')) - 4
+        box = QRectF(box_x, top + 1, left - box_x - 1, row_h - 3)
+        images = _timeline_cell_images(skin, 'selected' if marked else '')
+        if images:
+            _draw_cell_body(painter, images[0], box)
+        elif marked:
+            painter.fillRect(box, _selected_gradient(box))
         # logo (when known) and channel name
         logo_pix = skin.pixmap(channel.get('logo', ''))
         if logo_pix is not None:
             _draw_fit(painter, QRectF(_num(logo, 'x'), top, _num(logo, 'width'), _num(logo, 'height')), logo_pix)
         painter.setFont(skin.qfont(name.get('font')))
-        painter.setPen(parse_color(name.get('textcolor'), 'FFFFFFFF'))
+        painter.setPen(parse_color((marked and (title_t or {}).get('textselectedcolor')) or name.get('textcolor'), 'FFFFFFFF'))
         label = QRectF(_num(name, 'x'), top + (_num(name, 'y') - _num(logo, 'y')), _num(name, 'width'), _num(name, 'height'))
         painter.drawText(label, int(Qt.AlignLeft | Qt.AlignVCenter),
                          QFontMetrics(painter.font()).elidedText(channel.get('name', ''), Qt.ElideRight, int(label.width())))
@@ -1542,7 +1574,7 @@ def _draw_timeline_grid(painter, skin, screen, panel):
             cap = cell.height() * 38.0 / 52.0 if imgs else size * 2
             if imgs:
                 body, cap_l, cap_r = imgs
-                painter.drawPixmap(cell, body, QRectF(body.rect()))
+                _draw_cell_body(painter, body, cell)
                 if ev['start'] < t0 and cell.width() > cap * 1.5:
                     painter.drawPixmap(QRectF(cell.left(), cell.top(), cap, cell.height()), cap_l, QRectF(cap_l.rect()))
                 if ev['stop'] > t1 and cell.width() > cap * 1.5:
@@ -1550,8 +1582,7 @@ def _draw_timeline_grid(painter, skin, screen, panel):
             else:
                 grad = QLinearGradient(cell.topLeft(), cell.bottomLeft())
                 if selected:
-                    grad.setColorAt(0, QColor(110, 170, 205)); grad.setColorAt(0.5, QColor(60, 120, 160))
-                    grad.setColorAt(1, QColor(30, 75, 110))
+                    grad = _selected_gradient(cell)
                 elif running:
                     grad.setColorAt(0, QColor(120, 120, 120)); grad.setColorAt(0.5, QColor(70, 70, 70))
                     grad.setColorAt(1, QColor(35, 35, 35))
