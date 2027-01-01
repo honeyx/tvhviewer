@@ -34,6 +34,14 @@ except ImportError:
         import osdskin
     except ImportError:
         osdskin = None
+# Version = the git tag; the build writes it into _version.py
+try:
+    from ._version import VERSION
+except ImportError:
+    try:
+        from _version import VERSION
+    except ImportError:
+        VERSION = 'dev'
 import json
 import re
 import requests
@@ -1273,6 +1281,23 @@ MENU_TEXT_EN = {'Main Menu': 'Main Menu', 'htpcHome': 'Media Center', 'thePictur
                 "What's now": "What's on now", 'theMovies': 'Videos', 'Kodi': 'Kodi'}
 
 
+def app_version():
+    """The tag this build was made from. Run from a git checkout: what 'git describe' says"""
+    if VERSION != 'dev':
+        return VERSION
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.path.isdir(os.path.join(root, '.git')):
+        try:
+            out = subprocess.run(['git', '-C', root, 'describe', '--tags', '--always'], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+            text = out.stdout.decode('utf-8', 'replace').strip()
+            if out.returncode == 0 and text:
+                return text[1:] if re.match(r'v\d', text) else text
+        except Exception:
+            pass
+    return 'development version'
+
+
 VIDEO_EXTENSIONS = ('.ts', '.m2ts', '.mts', '.mp4', '.m4v', '.mkv', '.avi', '.mov', '.mpg', '.mpeg',
                     '.wmv', '.flv', '.webm', '.vob', '.divx')
 AUDIO_EXTENSIONS = ('.mp3', '.flac', '.m4a', '.ogg', '.wav', '.aac', '.wma', '.opus')
@@ -1796,6 +1821,291 @@ class KeyMapDialog(QDialog):
         return {command: ', '.join(k for k in self.keys[command] if k) for command in self._commands}
 
 
+def find_ffmpeg():
+    """ffmpeg next to the program (Windows build) or from the PATH; '' if there is none"""
+    if getattr(sys, 'frozen', False):
+        bundled = os.path.join(os.path.dirname(sys.executable), 'ffmpeg.exe' if sys.platform == 'win32' else 'ffmpeg')
+        if os.path.isfile(bundled):
+            return bundled
+    return shutil.which('ffmpeg') or ''
+
+
+def format_time(ms):
+    seconds = max(0, int(ms or 0)) // 1000
+    return '%d:%02d:%02d' % (seconds // 3600, seconds // 60 % 60, seconds % 60)
+
+
+class SeekBar(QWidget):
+    """Thin position line over the lower edge of the video while a file plays: click or drag to jump.
+    A window of its own, because nothing can be painted into (or layered inside) VLC's video window."""
+    seekRequested = pyqtSignal(float)          # 0.0 ... 1.0
+    MARGIN = 78                                # room for the times left and right of the line
+
+    def __init__(self, parent=None):
+        super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.position, self.length, self.time = 0.0, 0, 0
+        self.drag = None                       # position under the pressed mouse button
+        self.hover = None
+
+    def place(self, area):
+        height = 54
+        self.setGeometry(QRect(area.left(), area.bottom() + 1 - height, area.width(), height))
+
+    def set_state(self, position, length, time_ms):
+        self.position, self.length, self.time = max(0.0, min(1.0, position)), length, time_ms
+        self.update()
+
+    def _at(self, x):
+        return max(0.0, min(1.0, (x - self.MARGIN) / max(1.0, self.width() - 2.0 * self.MARGIN)))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.drag = self._at(event.x())
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        self.hover = self._at(event.x())
+        if self.drag is not None:
+            self.drag = self.hover
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.drag is not None:
+            self.position, self.drag = self._at(event.x()), None
+            self.update()
+            self.seekRequested.emit(self.position)
+
+    def leaveEvent(self, event):
+        self.hover = None
+        self.update()
+
+    def hideEvent(self, event):
+        self.drag = self.hover = None
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 130))
+        position = self.drag if self.drag is not None else self.position
+        left, right, y = self.MARGIN, w - self.MARGIN, h - 18
+        x = left + (right - left) * position
+        painter.setPen(QPen(QColor(255, 255, 255, 110), 3, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(left, y, right, y)
+        painter.setPen(QPen(QColor('#3d8ef8'), 3, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(QPoint(left, y), QPoint(int(x), y))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(255, 255, 255))
+        painter.drawEllipse(QRectF(x - 7, y - 7, 14, 14))
+        font = QFont(self.font())
+        font.setPixelSize(13)
+        painter.setFont(font)
+        painter.setPen(QColor(255, 255, 255))
+        if self.length > 0 or self.drag is None:
+            painter.drawText(QRect(0, y - 10, left - 12, 20), Qt.AlignRight | Qt.AlignVCenter,
+                             format_time(self.time if self.drag is None else position * self.length))
+        if self.length > 0:
+            painter.drawText(QRect(right + 12, y - 10, self.MARGIN - 12, 20), Qt.AlignLeft | Qt.AlignVCenter,
+                             format_time(self.length))
+            if self.hover is not None:         # the time a click would jump to
+                hx = int(left + (right - left) * self.hover)
+                painter.drawText(QRect(hx - 50, 2, 100, 18), Qt.AlignCenter, format_time(self.hover * self.length))
+        painter.end()
+
+
+def mosaic_channels(channels, current, services, subscriptions=()):
+    """[(channel, service uuid)] of every TV channel on the transponder (mux) the current channel is received
+    from - only those can be shown without occupying another tuner."""
+    def mux_of(service):
+        return service.get('multiplex_uuid') or (service.get('network'), service.get('multiplex'))
+    by_uuid = {s.get('uuid'): s for s in services}
+    candidates = [by_uuid[u] for u in current.get('services') or [] if u in by_uuid]
+    if not candidates:
+        return []
+    chosen = candidates[0]
+    if len(candidates) > 1:                    # on several transponders: the one the server is using right now
+        running = [str(s.get('service', '')) for s in subscriptions if s.get('channel') == current.get('name')]
+        chosen = next((c for c in candidates if c.get('multiplex') and any(c['multiplex'] in r for r in running)), chosen)
+    found = []
+    for channel in channels:
+        for uuid in channel.get('services') or []:
+            service = by_uuid.get(uuid)
+            if service and mux_of(service) == mux_of(chosen) and service.get('enabled', True) \
+                    and service.get('dvb_servicetype') not in (2, 10):        # 2 / 10 = radio
+                found.append((channel, uuid))
+                break
+    return found
+
+
+class MosaicScreen:
+    """Mosaic preview: the channels of the current transponder as small pictures, refreshed in turn.
+    Behaves like the other OSD windows (arrow keys, OK, Back). Every picture is one frame taken by ffmpeg."""
+    key = window_key = 'mosaic'
+    MAX_TILES = 36
+    PARALLEL = 3             # pictures fetched at the same time
+    REFRESH_SECONDS = 4      # pause before the same channel is fetched again
+    RETRY_SECONDS = 30       # ... after it failed
+    TIMEOUT_SECONDS = 15
+
+    def __init__(self, entries, current_uuid, base_url, auth, ffmpeg, title_of, on_ok, on_update, active):
+        self.lists, self.focus, self.values = {}, None, {}
+        self.base_url, self.auth, self.ffmpeg = base_url, auth, ffmpeg
+        self.title_of, self.on_ok, self.on_update, self.active = title_of, on_ok, on_update, active
+        self.current_uuid = current_uuid
+        self.tiles = [{'channel': c, 'service': s, 'image': None, 'logo': None, 'proc': None, 'due': 0.0, 'started': 0.0,
+                       'failed': False, 'by_channel': False} for c, s in entries[:self.MAX_TILES]]
+        for tile in self.tiles:
+            logo = tile['channel'].get('logo')
+            pix = QPixmap(logo) if logo else None
+            tile['logo'] = pix if pix is not None and not pix.isNull() else None
+        self.index = next((i for i, t in enumerate(self.tiles) if t['channel'].get('uuid') == current_uuid), 0)
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(300)
+        self.tick()
+
+    @property
+    def columns(self):
+        return 4 if len(self.tiles) <= 16 else (5 if len(self.tiles) <= 25 else 6)
+
+    # -- pictures --
+    def tick(self):
+        from PyQt5.QtCore import QProcess
+        now = time.monotonic()
+        running = [t for t in self.tiles if t['proc'] is not None]
+        for tile in running:
+            if now - tile['started'] > self.TIMEOUT_SECONDS:
+                tile['proc'].kill()
+        if not self.active():                      # other program in front: leave the server alone
+            return
+        waiting = sorted((t for t in self.tiles if t['proc'] is None and t['due'] <= now), key=lambda t: t['due'])
+        for tile in waiting[:max(0, self.PARALLEL - len(running))]:
+            proc = QProcess()
+            tile['proc'], tile['started'] = proc, now
+            if getattr(sys, 'frozen', False) and sys.platform.startswith('linux'):
+                from PyQt5.QtCore import QProcessEnvironment      # the system's ffmpeg must not get our libraries
+                env = QProcessEnvironment.systemEnvironment()
+                original = os.environ.get('LD_LIBRARY_PATH_ORIG')
+                env.insert('LD_LIBRARY_PATH', original) if original else env.remove('LD_LIBRARY_PATH')
+                proc.setProcessEnvironment(env)
+            proc.finished.connect(lambda *_a, t=tile: self._finished(t))
+            proc.errorOccurred.connect(lambda error, t=tile: error == QProcess.FailedToStart and self._finished(t))
+            proc.start(self.ffmpeg, self._arguments(tile))
+
+    def _arguments(self, tile):
+        # the service itself is surely on this transponder; users without 'advanced streaming' may only ask for the
+        # channel. Low weight: a preview never takes a tuner away from a recording or a viewer.
+        what = f"channel/{tile['channel'].get('uuid')}" if tile['by_channel'] else f"service/{tile['service']}"
+        args = ['-hide_banner', '-loglevel', 'error', '-nostdin']
+        if self.auth:
+            import base64
+            token = base64.b64encode(f'{self.auth[0]}:{self.auth[1]}'.encode('utf-8')).decode('ascii')
+            args += ['-headers', f'Authorization: Basic {token}\r\n']
+        return args + ['-probesize', '3M', '-analyzeduration', '3M',
+                       '-i', f'{self.base_url}/stream/{what}?profile=pass&weight=20',
+                       '-map', '0:v:0', '-an', '-sn', '-frames:v', '1', '-vf', 'yadif,scale=480:270',
+                       '-c:v', 'mjpeg', '-q:v', '4', '-pix_fmt', 'yuvj420p', '-f', 'image2pipe', 'pipe:1']
+
+    def _finished(self, tile):
+        proc = tile['proc']
+        if proc is None:
+            return
+        tile['proc'] = None
+        pix = QPixmap()
+        ok = pix.loadFromData(bytes(proc.readAllStandardOutput()))
+        now = time.monotonic()
+        if ok:
+            tile['image'], tile['failed'], tile['due'] = pix, False, now + self.REFRESH_SECONDS
+        elif not tile['by_channel'] and tile['image'] is None:
+            tile['by_channel'], tile['due'] = True, now          # second way at once
+        else:
+            tile['failed'], tile['due'] = True, now + self.RETRY_SECONDS
+        proc.deleteLater()
+        self.on_update()
+
+    def close(self):
+        self.timer.stop()
+        for tile in self.tiles:
+            proc, tile['proc'] = tile['proc'], None
+            if proc is not None:
+                proc.kill()
+                proc.waitForFinished(500)
+                proc.deleteLater()
+
+    # -- keys / mouse --
+    def handle(self, action):
+        step = {'left': -1, 'right': 1, 'up': -self.columns, 'down': self.columns}.get(action)
+        if step is not None:
+            target = self.index + step
+            if abs(step) == 1:
+                self.index = target % len(self.tiles)
+            elif 0 <= target < len(self.tiles):
+                self.index = target
+            elif step > 0 and self.index // self.columns < (len(self.tiles) - 1) // self.columns:
+                self.index = len(self.tiles) - 1              # down into a shorter last row
+            return True
+        if action == 'ok':
+            self.on_ok(self.tiles[self.index]['channel'])
+            return True
+        return False
+
+    def _tile_size(self, width, height):
+        rows = (len(self.tiles) + self.columns - 1) // self.columns
+        return width / self.columns, min(width / self.columns * 9 / 16, height / rows)
+
+    def tile_at(self, x, y, width, height):
+        w, h = self._tile_size(width, height)
+        column, row = int(x // w), int(y // h)
+        index = row * self.columns + column
+        return index if 0 <= column < self.columns and 0 <= index < len(self.tiles) else None
+
+    def paint(self, painter, width, height):
+        w, h = self._tile_size(width, height)
+        font = QFont()
+        font.setPixelSize(max(11, int(h * 0.105)))
+        for i, tile in enumerate(self.tiles):
+            rect = QRectF(i % self.columns * w, i // self.columns * h, w, h)
+            painter.fillRect(rect, QColor(18, 20, 24))
+            if tile['image'] is not None:
+                painter.drawPixmap(rect, tile['image'], QRectF(tile['image'].rect()))
+            else:
+                if tile['logo'] is not None:
+                    logo = tile['logo'].scaled(int(w * 0.45), int(h * 0.4), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    painter.drawPixmap(int(rect.center().x() - logo.width() / 2),
+                                       int(rect.center().y() - logo.height() / 2), logo)
+                if tile['failed']:
+                    self._text(painter, font, rect.adjusted(0, h * 0.62, 0, -h * 0.2), Qt.AlignCenter, '\u2715')
+            painter.setPen(QPen(QColor(0, 0, 0, 160), 1))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(rect)
+            channel = tile['channel']
+            self._text(painter, font, rect.adjusted(6, 3, -6, 0), Qt.AlignHCenter | Qt.AlignTop,
+                       f"{channel.get('number') or ''} {channel.get('name', '')}".strip())
+            self._text(painter, font, rect.adjusted(6, 0, -6, -4), Qt.AlignHCenter | Qt.AlignBottom, self.title_of(channel))
+        column, row = self.index % self.columns, self.index // self.columns
+        painter.setPen(QPen(QColor('#3d8ef8'), 4))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(QRectF(column * w + 2, row * h + 2, w - 4, h - 4))
+
+    @staticmethod
+    def _text(painter, font, rect, flags, text):
+        """One line, white with a dark edge: readable on any picture"""
+        if not text:
+            return
+        painter.setFont(font)
+        text = QFontMetrics(font).elidedText(text, Qt.ElideRight, int(rect.width()))
+        painter.setPen(QColor(0, 0, 0))
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (1, 1)):
+            painter.drawText(rect.translated(dx, dy), flags, text)
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(rect, flags, text)
+
+
 def create_server_recording(base, auth, start, stop, channel_uuid, title, description='', event_id=None, log=None,
                             start_extra=0, stop_extra=0):
     """Schedule a recording on the Tvheadend server. For a programme with an event id the
@@ -1891,6 +2201,7 @@ class TimerDialog(QDialog):
 class TVHeadendClient(QMainWindow):
     serverListReady = pyqtSignal(str, list, str)     # window key, rows, error text
     osdMessage = pyqtSignal(str)                     # notice for the OSD, from worker threads
+    mosaicReady = pyqtSignal(int, list, list, str)   # request number, services, subscriptions, error text
     logosReady = pyqtSignal()                        # channel logos were downloaded (worker thread)
 
     def __init__(self):
@@ -1979,6 +2290,18 @@ class TVHeadendClient(QMainWindow):
         self._osd_idle.setSingleShot(True)
         self._osd_idle.timeout.connect(self.close_osd_window)
         self._osd_mode = None
+
+        # playing a file: position line over the video, remembered positions
+        self._playing_file = False
+        self._file_path, self._file_time, self._file_length, self._file_saved_at = '', 0, 0, 0
+        self._file_fraction = 0.0
+        self._resume_at, self._resume_until, self._seek_to = 0, 0, None
+        self._position_cache = None
+        self._seek_mouse, self._seek_show_until = QPoint(-1, -1), 0
+        self.seek_bar = SeekBar(self)
+        self.seek_bar.seekRequested.connect(self._seek_file)
+        self._media_timer = QTimer(self)
+        self._media_timer.timeout.connect(self._media_tick)
 
         # Kodi hand-off state (see launch_kodi)
         self.kodi_active = False
@@ -2254,6 +2577,10 @@ class TVHeadendClient(QMainWindow):
         theme_menu.addAction(self.light_theme_action)
 
         view_menu.addSeparator()
+        mosaic_action = QAction("Mosaic Preview", self)
+        mosaic_action.setToolTip("Small live pictures of the channels on the current transponder")
+        mosaic_action.triggered.connect(self.open_mosaic)
+        view_menu.addAction(mosaic_action)
         show_channels_action = QAction("All Channels...", self)
         show_channels_action.triggered.connect(self.show_channel_dialog)
         view_menu.addAction(show_channels_action)
@@ -2304,6 +2631,11 @@ class TVHeadendClient(QMainWindow):
         self.auto_resume_action.setChecked(self.config.get('auto_resume_last_channel', False))
         self.auto_resume_action.triggered.connect(self.toggle_auto_resume)
         settings_menu.addAction(self.auto_resume_action)
+        self.resume_videos_action = QAction("Resume videos at last position", self)
+        self.resume_videos_action.setCheckable(True)
+        self.resume_videos_action.setChecked(bool(self.config.get('resume_videos', False)))
+        self.resume_videos_action.triggered.connect(self.toggle_resume_videos)
+        settings_menu.addAction(self.resume_videos_action)
 
         kodi_path_action = QAction("Kodi Path...", self)
         kodi_path_action.triggered.connect(self.set_kodi_path)
@@ -2788,6 +3120,9 @@ class TVHeadendClient(QMainWindow):
         yet this session. While a recording / video file plays, Play is Play/Pause."""
         if getattr(self, '_playing_file', False):
             try:
+                if self.media_player.get_state() == vlc.State.Ended:
+                    self.play_media_file(self._file_path, length=self._file_length)
+                    return
                 if self.media_player.is_playing():
                     self.media_player.pause()
                     self.statusbar.showMessage("Paused")
@@ -2873,7 +3208,8 @@ class TVHeadendClient(QMainWindow):
         'Jump +xx Seconds': 'Shift+Right',
         'Aspect Ratio': 'P',
     }, **{f'Number {d}': str(d) for d in range(10)},
-       **{f'Favourite {d}': f'Shift+{d}' for d in range(10)})
+       **{f'Favourite {d}': f'Shift+{d}' for d in range(10)},
+       **{'Mosaic Preview': 'V'})
     # keys that always work in addition to the profile (hardware keys, Esc as "back", Alt+Enter)
     EXTRA_KEYS = {'OSD Back': 'Esc', 'Mute': 'Volume Mute', 'Volume Up': 'Ctrl+Up', 'Volume Down': 'Ctrl+Down',
                   'Full Screen': 'Alt+Return', 'Pause': 'Ctrl+P', 'Record': 'Ctrl+R'}
@@ -3113,7 +3449,7 @@ class TVHeadendClient(QMainWindow):
     # keys that keep working while an OSD window has the remote
     OSD_PASSTHROUGH = ('Mute', 'Volume Up', 'Volume Down', 'Record',
                        'Channel Plus', 'Channel Minus', 'Favourite Plus', 'Favourite Minus',
-                       'Channel List', 'OSD Channel List', 'OSD Favourites List', 'OSD Menu')   # these toggle/switch the open window
+                       'Channel List', 'OSD Channel List', 'OSD Favourites List', 'OSD Menu', 'Mosaic Preview')   # these toggle/switch the open window
     OSD_IDLE_MS = 40000   # an open OSD window closes itself after this long without input
 
     def apply_osd_input_state(self):
@@ -3147,6 +3483,8 @@ class TVHeadendClient(QMainWindow):
         if self.osd_screen is not None and self._osd_mode == mode:
             self.close_osd_window()      # same key again = toggle off
             return
+        if self.osd_screen is not None and self.osd_screen.key == 'mosaic':
+            self.close_osd_window()
         if key in FILE_WINDOWS:
             roots = self.media_folders(key)
             if not roots:
@@ -3215,7 +3553,7 @@ class TVHeadendClient(QMainWindow):
             self.osd_screen = osdskin.OSDMenuScreen(self.osd_skin, entries, on_ok=self._osd_menu_ok)
             last = self.config.get('osd_last_menu', '')       # reopen at the entry used last
             ids = [e['id'] for e in self.osd_screen.items]
-            if last in ids:
+            if last and last in ids:
                 self.osd_screen.index = ids.index(last)
                 self.osd_screen._update()
             self._log_missing_icons()
@@ -3233,6 +3571,101 @@ class TVHeadendClient(QMainWindow):
             self._osd_thumb_timer.timeout.connect(self._osd_update_thumb)
         self._osd_thumb_timer.start(1000)
         self._osd_update_thumb()
+
+    # -- mosaic preview ---------------------------------------------------------
+    def open_mosaic(self):
+        """Small pictures of all channels on the current transponder (needs no skin)"""
+        t = self._t
+        if self.osd_screen is not None and self.osd_screen.key == 'mosaic':
+            self.close_osd_window()
+            return
+        if osdskin is None or self.kodi_active:
+            return
+        self.close_osd_window()
+        if not self.current_channel_data or self._playing_file:
+            self._notify(t("Mosaik-Vorschau: zuerst einen Sender einschalten", "Mosaic preview: tune a channel first"))
+            return
+        if not find_ffmpeg():
+            self._notify(t("Mosaik-Vorschau: ffmpeg ist nicht installiert", "Mosaic preview: ffmpeg is not installed"))
+            return
+        if not getattr(self, '_mosaic_connected', False):
+            self.mosaicReady.connect(self._mosaic_ready)
+            self._mosaic_connected = True
+        self._mosaic_request = request = getattr(self, '_mosaic_request', 0) + 1
+        base, auth = self._server_base()
+        base = base.rstrip('/')
+        cached = getattr(self, '_mosaic_services', None)
+
+        def work():
+            try:
+                if cached and cached[0] == base and time.time() - cached[1] < 600:
+                    services = cached[2]
+                else:
+                    reply = requests.get(f'{base}/api/mpegts/service/grid', params={'limit': 100000}, auth=auth, timeout=15)
+                    if reply.status_code in (401, 403):
+                        raise PermissionError
+                    reply.raise_for_status()
+                    services = reply.json().get('entries', [])
+                    self._mosaic_services = (base, time.time(), services)
+                try:
+                    subs = requests.get(f'{base}/api/status/subscriptions', auth=auth, timeout=5).json().get('entries', [])
+                except Exception:
+                    subs = []
+                self.mosaicReady.emit(request, services, subs, '')
+            except PermissionError:
+                self.mosaicReady.emit(request, [], [], t("der Tvheadend-Benutzer braucht Admin-Rechte",
+                                                         "the Tvheadend user needs admin rights"))
+            except Exception as e:
+                self.mosaicReady.emit(request, [], [], str(e)[:90])
+        threading.Thread(target=work, daemon=True).start()
+
+    def _mosaic_ready(self, request, services, subscriptions, error):
+        if request != self._mosaic_request or self.osd_screen is not None or self._playing_file or self.kodi_active:
+            return                                  # something else was opened meanwhile
+        t = self._t
+        title = t("Mosaik-Vorschau: ", "Mosaic preview: ")
+        if error:
+            self._log("Mosaic preview: " + error)
+            self._notify(title + error)
+            return
+        current = self.current_channel_data or {}
+        entries = mosaic_channels(self.channels, current, services, subscriptions)
+        if len(entries) < 2:
+            self._notify(title + t("keine weiteren Sender auf diesem Transponder", "no other channels on this transponder"))
+            return
+        if self.osd_overlay is None:
+            self.osd_overlay = osdskin.OSDOverlay(self)
+        overlay = self.osd_overlay
+        base, auth = self._server_base()
+        self.osd_screen = MosaicScreen(entries, current.get('uuid'), base.rstrip('/'), auth, find_ffmpeg(),
+                                       self._title_now, self._mosaic_ok, overlay.update, overlay.isVisible)
+        self._osd_mode = ('mosaic', False)
+        overlay.screen = self.osd_screen
+        area = QRect(self.video_frame.mapToGlobal(QPoint(0, 0)), self.video_frame.size())
+        overlay.show_layer(self.osd_skin or object(), 'mosaic', {}, area, None)
+        self.apply_osd_input_state()
+
+    def _title_now(self, channel):
+        now = time.time()
+        for event in self.epg_cache['events_by_channel'].get(channel.get('uuid'), []):
+            if event.get('start', 0) <= now < event.get('stop', 0):
+                return _epg_text(event.get('title'))
+        return ''
+
+    def _mosaic_ok(self, channel):
+        self.close_osd_window()
+        if channel.get('uuid') != (self.current_channel_data or {}).get('uuid'):
+            self.play_channel_by_data(channel)
+
+    def _mosaic_click(self, pos):
+        """Mouse click on a picture: tune that channel"""
+        screen = self.osd_screen
+        index = screen.tile_at(pos.x(), pos.y(), self.video_frame.width(), self.video_frame.height())
+        if index is None:
+            self.close_osd_window()
+        else:
+            screen.index = index
+            screen.handle('ok')
 
     def _osd_update_thumb(self):
         """Windows with a video window show the live picture as a thumbnail: a snapshot once a second"""
@@ -3256,7 +3689,7 @@ class TVHeadendClient(QMainWindow):
 
     def _touch_osd(self):
         """Any input restarts the idle countdown of an open OSD window"""
-        if self.osd_screen is not None:
+        if self.osd_screen is not None and self.osd_screen.key != 'mosaic':      # the mosaic stays until closed
             self._osd_idle.start(self.OSD_IDLE_MS)
 
     def close_osd_window(self):
@@ -3270,9 +3703,13 @@ class TVHeadendClient(QMainWindow):
             self.osd_overlay.picture = None
             self.osd_overlay.hide_layer('picture')
         self._osd_mode = None
+        self._mosaic_request = getattr(self, '_mosaic_request', 0) + 1       # drop a mosaic still being prepared
+        if self.osd_screen is not None and self.osd_screen.key == 'mosaic':
+            self.osd_screen.close()
         self.osd_screen = None
         if self.osd_overlay is not None:
             self.osd_overlay.screen = None
+            self.osd_overlay.hide_layer('mosaic')
             self.osd_overlay.hide_layer('screen')
         self.apply_osd_input_state()
 
@@ -3402,6 +3839,8 @@ class TVHeadendClient(QMainWindow):
             QTimer.singleShot(0, lambda: self.open_osd_window('timer'))
         elif entry_id == '6':                 # Movies / Videos
             QTimer.singleShot(0, lambda: self.open_osd_window('videos'))
+        elif (entry.get('script') or '').lower() == 'togglepreview' or entry.get('text') == 'Mosaic Preview':
+            QTimer.singleShot(0, self.open_mosaic)
         elif entry_id == '102':               # Clock
             self.show_osd('clock', 5000)
         else:
@@ -3528,7 +3967,8 @@ class TVHeadendClient(QMainWindow):
             if upcoming and e.get('sched_status') == 'recording':
                 text = "\u25cf " + text
             rows.append({'label1': text, 'label2': '', 'label3': '', 'icon': '',
-                         'data': {'uuid': e.get('uuid', ''), 'title': title, 'finished': not upcoming}})
+                         'data': {'uuid': e.get('uuid', ''), 'title': title, 'finished': not upcoming,
+                                  'length': max(0, int(e.get('duration') or e.get('stop', 0) - e.get('start', 0))) * 1000}})
         list_id = next(iter(screen.lists), None)
         if list_id is not None:
             screen.lists[list_id].set_items(rows, 0)
@@ -3545,7 +3985,7 @@ class TVHeadendClient(QMainWindow):
             return
         url, _ = self._server_base(with_auth=True)
         self.close_osd_window()
-        self.play_media_file('%s/dvrfile/%s' % (url, item['data']['uuid']))
+        self.play_media_file('%s/dvrfile/%s' % (url, item['data']['uuid']), length=item['data'].get('length', 0))
 
     def media_paths(self, key):
         """Folders configured for a file window, as typed (several are possible: e.g. more than one NAS)"""
@@ -3795,21 +4235,168 @@ class TVHeadendClient(QMainWindow):
                 self.osd_overlay.show_layer(self.osd_skin, 'screen', self.osd_values(), area, None)
         self.apply_osd_input_state()
 
-    def play_media_file(self, path):
+    def play_media_file(self, path, start=None, length=0):
         """Play a recording / video file in the main player"""
         if self.kodi_active:
             self.statusbar.showMessage("Kodi is running - playback is paused until it is closed")
             return
+        self._leave_file()
+        if self.osd_screen is not None and self.osd_screen.key == 'mosaic':
+            self.close_osd_window()
         try:
             # python-vlc takes any name with a ':' for a URL; mounted shares (gvfs: 'smb-share:server=...')
             # are plain files, so open existing paths as such
             media = self.instance.media_new_path(path) if os.path.exists(path) else self.instance.media_new(path)
+            self._file_path, self._file_time, self._file_length, self._file_fraction = path, 0, length, 0.0
+            self._file_saved_at = time.monotonic()
+            resume, fraction = self._stored_position(path) if start is None else (0, 0)
+            self._resume_at = resume
+            self._seek_to = start            # 0.0 ... 1.0: wanted position when a finished file is started again
+            self._resume_until = time.monotonic() + 15
+            if resume and '://' not in path:
+                media.add_option(':start-time=%d' % (resume // 1000))
+            elif resume:                     # over HTTP VLC only knows relative positions in a .ts
+                self._seek_to = fraction
             self.media_player.set_media(media)
             self.media_player.play()
             self._playing_file = True
+            self._media_timer.start(200)
             self.statusbar.showMessage(f"Playing: {os.path.basename(path)}")
+            if resume:
+                self._notify(self._t("Fortgesetzt bei ", "Resumed at ") + format_time(resume))
         except Exception as e:
             self.statusbar.showMessage(f"Couldn't play {os.path.basename(path)}: {e}")
+
+    # -- position in a file: seek bar, remembered positions ----------------------
+    SEEKBAR_MS = 2500            # the position line disappears this long after the last mouse movement
+    RESUME_MIN_MS = 30000        # shorter than this counts as "not watched"
+
+    def _media_tick(self):
+        """Five times a second while a file plays"""
+        from PyQt5.QtGui import QCursor
+        if not self._playing_file:
+            self._media_timer.stop()
+            self.seek_bar.hide()
+            return
+        player, now = self.media_player, time.monotonic()
+        ended = player.get_state() == vlc.State.Ended
+        if ended:
+            self._forget_position(self._file_path)
+            self._file_time = 0
+        else:
+            self._file_length = max(self._file_length, player.get_length() or 0)
+            position = player.get_time() or 0
+            if self._seek_to is not None and position > 0:
+                player.set_position(self._seek_to)
+                self._seek_to = None
+            if self._resume_at and (position >= self._resume_at - 15000 or now > self._resume_until):
+                self._resume_at = 0                  # arrived; until then the stored position is left alone
+            if position > 0 and not self._resume_at:
+                self._file_time, self._file_fraction = position, max(0.0, player.get_position())
+            if now - self._file_saved_at > 10:
+                self._file_saved_at = now
+                self._remember_position()
+        pos = QCursor.pos()
+        area = QRect(self.video_frame.mapToGlobal(QPoint(0, 0)), self.video_frame.size())
+        if pos != self._seek_mouse:
+            self._seek_mouse = pos
+            if area.contains(pos):
+                self._show_seek_bar()
+        bar = self.seek_bar
+        visible = bar.drag is not None or (now < self._seek_show_until and self.osd_screen is None
+                                           and self.osd_dialog is None
+                                           and QApplication.applicationState() == Qt.ApplicationActive)
+        if visible and (ended or player.is_seekable()):
+            where = 1.0 if ended else player.get_position()
+            bar.place(area)
+            bar.set_state(where if where > 0 else 0.0, self._file_length, self._file_length if ended else player.get_time())
+            if not bar.isVisible():
+                bar.show()
+                bar.raise_()
+        elif bar.isVisible():
+            bar.hide()
+
+    def _show_seek_bar(self):
+        self._seek_show_until = time.monotonic() + self.SEEKBAR_MS / 1000.0
+
+    def _seek_file(self, position):
+        """Click on the position line"""
+        self._show_seek_bar()
+        if not self._playing_file:
+            return
+        try:
+            if self.media_player.get_state() == vlc.State.Ended:         # finished: VLC has to open it again
+                self.play_media_file(self._file_path, start=position, length=self._file_length)
+                return
+            self._resume_at = 0
+            self.media_player.set_position(min(position, 0.999))
+        except Exception as e:
+            self.statusbar.showMessage(f"Jump failed: {e}")
+
+    def toggle_resume_videos(self, checked):
+        self.config['resume_videos'] = bool(checked)
+        self.save_config()
+
+    @staticmethod
+    def _position_key(path):
+        """Files by path; server recordings by their id (the URL contains the password)"""
+        match = re.search(r'/dvrfile/([^/?]+)', path) if '://' in path else None
+        return 'dvrfile/' + match.group(1) if match else path
+
+    def _positions(self):
+        if self._position_cache is None:
+            try:
+                with open(os.path.join(self.config_dir, 'positions.json'), encoding='utf-8') as f:
+                    data = json.load(f)
+                self._position_cache = {k: [int(v[0]), float(v[1])] for k, v in data.items()}
+            except Exception:
+                self._position_cache = {}
+        return self._position_cache
+
+    def _save_positions(self):
+        positions = self._positions()
+        while len(positions) > 500:                 # oldest first
+            del positions[next(iter(positions))]
+        target = os.path.join(self.config_dir, 'positions.json')
+        try:
+            with open(target + '.tmp', 'w', encoding='utf-8') as f:
+                json.dump(positions, f, indent=1, ensure_ascii=False)
+            os.replace(target + '.tmp', target)
+        except Exception as e:
+            print(f"Debug: couldn't save positions: {e}")
+
+    def _stored_position(self, path):
+        if not self.config.get('resume_videos') or path.lower().endswith(AUDIO_EXTENSIONS):
+            return 0, 0.0
+        return self._positions().get(self._position_key(path), (0, 0.0))
+
+    def _forget_position(self, path):
+        if path and self._positions().pop(self._position_key(path), None) is not None:
+            self._save_positions()
+
+    def _remember_position(self):
+        """Store where the playing video is; a video seen (almost) to the end starts from the beginning next time"""
+        path = self._file_path
+        if not self.config.get('resume_videos') or not path or path.lower().endswith(AUDIO_EXTENSIONS) \
+                or self._resume_at or self._file_time <= 0:
+            return
+        length = self._file_length
+        if self._file_time < self.RESUME_MIN_MS or self._file_fraction > 0.97 \
+                or (length and self._file_time > length - 30000):
+            self._forget_position(path)
+            return
+        positions = self._positions()
+        positions.pop(self._position_key(path), None)          # newest last
+        positions[self._position_key(path)] = [int(self._file_time), round(self._file_fraction, 5)]
+        self._save_positions()
+
+    def _leave_file(self):
+        """Call before something else plays / playback stops"""
+        if self._playing_file:
+            self._remember_position()
+        self._playing_file = False
+        self._media_timer.stop()
+        self.seek_bar.hide()
 
     def _osd_changed(self, list_id, item):
         if list_id == '2':
@@ -3883,6 +4470,7 @@ class TVHeadendClient(QMainWindow):
             'OSD Music': lambda: self.open_osd_window('music'),
             'OSD Pictures': lambda: self.open_osd_window('pictures'),
             'OSD HTPC Menu': lambda: self.open_osd_window('home'),
+            'Mosaic Preview': self.open_mosaic,
             'OSD Red': lambda: self.osd_color('red'),
             'OSD Green': lambda: self.osd_color('green'),
             'OSD Yellow': lambda: self.osd_color('yellow'),
@@ -4019,6 +4607,7 @@ class TVHeadendClient(QMainWindow):
         try:
             if self.media_player.is_seekable():
                 self.media_player.set_time(max(0, self.media_player.get_time() + int(delta * 1000)))
+                self._show_seek_bar()
                 self.statusbar.showMessage("%+d s" % delta)
             else:
                 self.statusbar.showMessage("Can't jump in a live stream")
@@ -4709,7 +5298,12 @@ class TVHeadendClient(QMainWindow):
             return
 
         # Kodi is up: remember what was playing, then free video + audio
-        was_playing = bool(self.media_player.is_playing())
+        was_playing = bool(self.media_player.is_playing()) and not self._playing_file
+        self._kodi_resume_file = None
+        if self._playing_file:               # a video continues where it was
+            self._kodi_resume_file = (self._file_path, self._file_fraction, self._file_length)
+        self._leave_file()
+        self.close_osd_window()
         self._kodi_resume_channel = self.current_channel_data if was_playing else None
         self.kodi_active = True
         self.media_player.stop()
@@ -4788,7 +5382,10 @@ class TVHeadendClient(QMainWindow):
         self._restore_fullscreen_after_kodi()
         channel = self._kodi_resume_channel
         self._kodi_resume_channel = None
-        if channel:
+        video, self._kodi_resume_file = getattr(self, '_kodi_resume_file', None), None
+        if video:
+            self.play_media_file(video[0], start=video[1], length=video[2])
+        elif channel:
             self.play_channel_by_data(channel)
         else:
             self.statusbar.showMessage("Kodi closed")
@@ -4904,7 +5501,7 @@ class TVHeadendClient(QMainWindow):
     def stop_playback(self):
         print("Debug: Stopping playback")
         """Stop current playback"""
-        self._playing_file = False
+        self._leave_file()
         self.media_player.stop()
         self.statusbar.showMessage("Playback stopped")
 
@@ -5151,8 +5748,14 @@ class TVHeadendClient(QMainWindow):
     def eventFilter(self, obj, event):
         """Handle double-click and key events"""
         if obj == self.video_frame:
+            if event.type() == event.MouseButtonPress and event.button() == Qt.LeftButton \
+                    and self.osd_screen is not None and self.osd_screen.key == 'mosaic':
+                self._mosaic_clicked_at = time.time()
+                self._mosaic_click(event.pos())
+                return True
             if event.type() == event.MouseButtonDblClick:
-                self.toggle_fullscreen()
+                if time.time() - getattr(self, '_mosaic_clicked_at', 0) > 0.8:    # second half of a click on a picture
+                    self.toggle_fullscreen()
                 return True
             
         # Handle key events for both main window and fullscreen window
@@ -5225,7 +5828,7 @@ class TVHeadendClient(QMainWindow):
         about_text = (
             "<div style='text-align: center;'>"
             "<h2>TVHviewer</h2>"
-            "<p>Version 1.0</p>"
+            f"<p>Version {app_version()}</p>"
             "<p>A more modern desktop client for Tvheadend. Watch and record live TV.</p>"
             "<p style='margin-top: 20px;'><b>Fork maintained by:</b><br>"
             "honeyx \u2014 <a href='https://github.com/honeyx/tvhviewer'>github.com/honeyx/tvhviewer</a></p>"
@@ -5831,6 +6434,8 @@ class TVHeadendClient(QMainWindow):
 
     def closeEvent(self, event):
         """Save configuration when closing the application"""
+        self._leave_file()
+        self.close_osd_window()
         self.save_config()
         super().closeEvent(event)
 
@@ -6236,7 +6841,11 @@ class TVHeadendClient(QMainWindow):
         if self.kodi_active:
             self.statusbar.showMessage("Kodi is running - live TV is paused until it is closed")
             return
-        self._playing_file = False
+        self._leave_file()
+        screen = self.osd_screen
+        if screen is not None and screen.key == 'mosaic' and \
+                (channel_data or {}).get('uuid') not in [x['channel'].get('uuid') for x in screen.tiles]:
+            self.close_osd_window()          # other transponder: the previews would need a second tuner
         try:
             self.current_channel_data = channel_data
             if channel_data and channel_data.get('name'):
@@ -7278,6 +7887,9 @@ def main():
         if sys.platform.startswith('linux'):
             QCoreApplication.setAttribute(Qt.AA_X11InitThreads, True)
             os.environ["QT_QPA_PLATFORM"] = "xcb"
+            # Window instance name. Without it Qt reads the program arguments back for every new window, which
+            # crashed at random on start ('std::bad_alloc' in QCoreApplication::arguments)
+            os.environ.setdefault('RESOURCE_NAME', 'tvhviewer')
         
         if sys.platform == 'win32':
             try:   # own taskbar identity instead of the one of python.exe
