@@ -1737,6 +1737,12 @@ class OSDOverlay(QWidget):
                     painter.drawPixmap((self.width() - scaled.width()) // 2,
                                        (self.height() - scaled.height()) // 2, scaled)
                     painter.restore()
+            elif key == 'mosaic':                # draws itself, no skin involved
+                if getattr(self.screen, 'key', '') == 'mosaic':
+                    painter.save()
+                    painter.setOpacity(1.0)
+                    self.screen.paint(painter, self.width(), self.height())
+                    painter.restore()
             elif key == 'screen':
                 if self.screen is not None:
                     render(painter, self.skin, getattr(self.screen, 'window_key', self.screen.key), {**self.values, **self.screen.values, **(self.dynamic() if self.dynamic else {})},
